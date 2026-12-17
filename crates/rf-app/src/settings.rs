@@ -1491,6 +1491,8 @@ pub struct Settings {
     pub windows_preview_icons: Option<PlaceholderIconsPref>,
     /// The bookmarks bar under the address bar (`bookmarks`, issue 694).
     pub bookmarks_bar: bool,
+    pub studio_view: bool,
+    pub studio_projects: Vec<String>,
     /// A bookmark dragged along the bar takes its new place while it is dragged, the others making room, as tabs do in a browser,
     /// instead of a line where it will go.
     pub bookmarks_live_drag: bool,
@@ -2328,6 +2330,8 @@ impl Default for Settings {
             windows_placeholder_icons: PlaceholderIconsPref::Off,
             windows_preview_icons: None,
             bookmarks_bar: false,
+            studio_view: false,
+            studio_projects: Vec::new(),
             bookmarks_live_drag: true,
             bookmarks_bar_tab_height: false,
             show_overlays: true,
@@ -2767,6 +2771,8 @@ pub fn tile_size_line() -> bool {
 }
 
 static TILE_SIZE_LINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STUDIO_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn studio_enabled()->bool{STUDIO_ENABLED.load(std::sync::atomic::Ordering::Relaxed)}
 
 static TILE_NAME_LINES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
@@ -3190,6 +3196,7 @@ impl Settings {
         COMPACT_ITEMS.store(self.compact_items, Ordering::Relaxed);
         TILE_NAME_LINES.store(self.tile_name_lines.clamp(2, 4), Ordering::Relaxed);
         TILE_SIZE_LINE.store(self.tile_size_line, Ordering::Relaxed);
+        STUDIO_ENABLED.store(self.studio_view, Ordering::Relaxed);
         crate::places::RECENT_ARRIVALS.store(self.recent_arrivals, Ordering::Relaxed);
         rf_win::dnd::set_plain_drag(match self.plain_drag {
             PlainDrag::Auto => 0,

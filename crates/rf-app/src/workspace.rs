@@ -34,6 +34,8 @@ mod sidebar_groups_view;
 // the bookmarks bar under the address bar (setting `bookmarks_bar`, issue 694)
 #[path = "bookmarks_bar.rs"]
 mod bookmarks_bar;
+#[path = "studio.rs"]
+mod studio;
 
 /// Payload while a pinned sidebar entry is dragged (reordering).
 #[derive(Clone)]
@@ -660,6 +662,7 @@ impl Tab {
 }
 
 pub struct Workspace {
+    studio: studio::Desk,
     tabs: Vec<Tab>,
     /// Compact overlay (small, always-on-top window): the placement to restore on exit.
     compact: Option<CompactRestore>,
@@ -2142,6 +2145,7 @@ impl Workspace {
             preview,
             quick_look: None,
             preview_open: prefs.preview_open,
+            studio: studio::Desk::default(),
             preview_no_room: false,
             shelf,
             shelf_open: false,
@@ -2611,9 +2615,14 @@ impl Workspace {
                 });
             }
             FolderEvent::QuickLook => this.toggle_quick_look(cx),
+            FolderEvent::StudioDraft => {
+                this.studio.panel=0;
+                this.studio_panel(3,cx);
+            }
             FolderEvent::CloseDirectLook => this.close_direct_look(cx),
             // (Windows' own Open / Save dialog closes on Escape: ours too, issue 389)
             FolderEvent::Escape => {
+                this.close_studio_compare(cx);
                 if this.picker.is_some() {
                     crate::picker::cancel(this, window);
                 }
@@ -10043,7 +10052,10 @@ impl Render for Workspace {
         let picker_matte = self.picker.is_some()
             && !cx.global::<crate::settings::Settings>().picker_see_through
             && !matches!(cx.global::<crate::settings::Settings>().backdrop_in_use(), crate::settings::BackdropPref::Mica | crate::settings::BackdropPref::MicaAlt);
-        let p = if picker_matte { p.matte() } else { p };
+        let mut p = if picker_matte { p.matte() } else { p };
+        if self.picker.is_none() && cx.global::<crate::settings::Settings>().studio_view {
+            studio::theme_colors(&mut p);
+        }
         // Mica / frame follow the app's theme, not only the system one (re-applied when either
         // changes: GPUI resets it on a system theme switch)
         let prefs = cx.global::<crate::settings::Settings>();
@@ -10166,6 +10178,15 @@ impl Render for Workspace {
             plus_claimed: self.plus_lens_claimed,
         };
         let toolbar = self.render_toolbar(&p, window, cx);
+        let studio_on = self.picker.is_none() && self.compact.is_none() && cx.global::<crate::settings::Settings>().studio_view;
+        let studio_header = studio_on.then(||self.studio_header(&p,cx));
+        let studio_inspector = studio_on && self.preview_open && self.viewport_w>=755.;
+        let studio_side = studio_inspector.then(||self.studio_sidebar(&p,cx));
+        let studio_compare=if studio_inspector {self.studio_compare(window,&p,cx)} else {None};
+        if !studio_on && self.studio.watching.is_some(){self.watch_renders(None,cx);}
+        if !studio_on && self.active_tab().read(cx).studio_group {
+            self.with_tab(cx,|v,cx|v.group_revisions(false,cx));
+        }
         let bookmarks_bar = self.render_bookmarks_bar(&p, window, cx);
         // the command bar acts on the tab's list: not in Settings, nor on Home's shelves…
         // (the Windows look keeps it on Home too by default, greyed out as Explorer's is: it went away and the page jumped up,
@@ -10571,7 +10592,7 @@ impl Render for Workspace {
         let floating_preview = !preview_bottom && !room_for_preview && narrow_mode == crate::settings::NarrowPreviewMode::Float;
         let force_normal_preview = !room_for_preview && narrow_mode == crate::settings::NarrowPreviewMode::Normal;
         let has_room = room_for_preview || floating_preview || force_normal_preview;
-        let pane_shown = self.preview_open && self.compact.is_none() && has_room && previewable;
+        let pane_shown = !studio_on && self.preview_open && self.compact.is_none() && has_room && previewable;
         // the tabs in their column at the left (issue 1790), beside the toolbar and the file list
         let vertical_rail = vertical_tabs.then(|| self.render_vertical_tabs(&p, window, cx));
         // (the toolbar is drawn before this: a change of room draws once more, so its button follows)
@@ -10713,7 +10734,9 @@ impl Render for Workspace {
                 this.detach_tab(d.ix, window, cx)
             }))
             .child(content);
-        let main_row: AnyElement = if preview_bottom {
+        let main_row: AnyElement = if studio_on {
+            h_flex().flex_1().min_h_0().relative().child(list_slot).children(shelf).children(studio_side).into_any_element()
+        } else if preview_bottom {
             self.preview_bottom_row(list_slot, shelf, bottom_pane, cx)
         } else {
             h_flex().flex_1().min_h_0().relative().child(list_slot).children(shelf).children(preview).into_any_element()
@@ -11033,6 +11056,7 @@ impl Render for Workspace {
                             .when(!windows_theme && !compact, |d| d.mr_2().rounded(theme::RADIUS).border_1().border_color(p.border))
                             .when(left_inset > 0., |d| d.ml_2())
                             .when(!windows_theme && compact, |d| d.rounded_tl(theme::RADIUS).border_l_1().border_t_1().border_color(p.border))
+                            .children(studio_header)
                             .children(content_commandbar)
                             .children(filter_strip)
                             // (in the Open / Save dialog, a click in the list is the user's own pick: PickSession::touched)
@@ -11171,6 +11195,7 @@ impl Render for Workspace {
             .children(self.palette.clone())
             .children(self.quick_jump.clone())
             .children(crate::fluent_menu::current(window, cx))
+            .children(studio_compare)
             .children(crate::prompt::current(window, cx))
             .children(crate::prop_chooser::overlay(window, cx))
             .children(crate::torrent_choice::overlay(window, cx))

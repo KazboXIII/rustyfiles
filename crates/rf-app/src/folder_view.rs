@@ -828,6 +828,7 @@ pub enum FolderEvent {
     OpenInNewWindow(Location),
     /// Space toggles the user's chosen previewer for the focused item.
     QuickLook,
+    StudioDraft,
     /// Esc closes the DirectLook window even when Space belongs to QuickLook (issue 1929).
     CloseDirectLook,
     /// Escape with nothing of the list's own to undo (no rename, no DirectLook): an Open / Save dialog closes on it (issue 389).
@@ -1546,6 +1547,8 @@ fn hand_cursor(pref: crate::settings::ClickPref, is_dir: bool) -> bool {
 }
 
 pub struct FolderView {
+    pub(crate) studio_group: bool,
+    pub(crate) revisions: HashMap<u32,Vec<u32>>,
     pub history: History,
     /// Set by the workspace while this view is one of two panes.
     pub(crate) dual: bool,
@@ -2104,6 +2107,8 @@ impl FolderView {
             grid_units_for: (0, 0, 0, 0),
             photo_layout: None,
             view_gen: 0,
+            studio_group: false,
+            revisions: HashMap::new(),
             photo_aspects: HashMap::new(),
             photo_aspect_gen: 0,
             photo_group: false,
@@ -4619,6 +4624,13 @@ impl FolderView {
         self.rows = view.rows;
         self.row_of_vi = view.row_of_vi;
         self.visible = view.visible;
+        self.revisions.clear();
+        if self.studio_group && self.rows.is_empty() && matches!(self.location(),Location::Path(_))
+            && self.parents.is_empty() && self.compare.is_none() {
+            self.revisions = rf_core::versions::stacks(&self.entries,&self.visible);
+            let hidden:HashSet<u32>=self.revisions.values().flat_map(|v|v.iter().skip(1).copied()).collect();
+            self.visible.retain(|id|!hidden.contains(id));
+        }
         // folded groups: their header stays, their items are not in the list
         if !self.collapsed.is_empty() && !self.rows.is_empty() && matches!(self.view_mode, ViewMode::Details | ViewMode::Grid) {
             let (mut rows, mut row_of_vi, mut visible) = (Vec::with_capacity(self.rows.len()), Vec::new(), Vec::new());
@@ -4649,6 +4661,18 @@ impl FolderView {
         if self.cursor.is_none() {
             self.focus_walk = false;
         }
+    }
+
+    pub(crate) fn group_revisions(&mut self, enabled:bool,cx:&mut Context<Self>){
+        if self.studio_group==enabled {return}
+        self.studio_group=enabled;
+        if enabled {
+            self.group=GroupBy::None;
+            self.collapsed.clear();
+            if self.photos(){self.grid_style=GridStyle::Tiles;}
+        }
+        self.rebuild_visible();
+        cx.notify();
     }
 
     pub fn set_group(&mut self, g: GroupBy, cx: &mut Context<Self>) {
@@ -5411,6 +5435,7 @@ impl FolderView {
         cx.notify();
     }
 
+    pub(crate) fn studio_zoom(&self)->u8{self.grid_size}
     fn grid_tile_w(&self) -> Pixels {
         match self.grid_style {
             GridStyle::Tiles => px(GRID_SIZES[self.grid_size as usize].0),
@@ -5421,6 +5446,9 @@ impl FolderView {
         }
     }
     fn grid_row_h(&self) -> Pixels {
+        if crate::settings::studio_enabled() && self.grid_style==GridStyle::Tiles && self.grid_tile_w()>=px(160.) && self.renaming.is_none(){
+            return self.grid_tile_w()*0.69+px(66.)
+        }
         match self.grid_style {
             GridStyle::Photos => px(photos::OTHER_PITCH),
             // (the size line under the name, when it is on, is one more line of the name's height: issue 841)
@@ -6083,6 +6111,8 @@ impl FolderView {
         // it too: issue 1011)
         let tag_dot = self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx));
         // (and the picture's own drawn size inside the square box: the corner play mark sits on the picture, not on the box)
+        let studio_tile = cx.global::<crate::settings::Settings>().studio_view && style==GridStyle::Tiles && tile_w>=px(160.);
+        let studio_image = if studio_tile {thumb.clone()}else{None};
         let (visual, drawn_px, pic): (AnyElement, Pixels, (Pixels, Pixels)) = match thumb {
             Some(im) => {
                 // The picture's own proportions, fitted to the square box by hand: a portrait picture (a phone's video) kept the box's
@@ -6304,7 +6334,8 @@ impl FolderView {
         let name_text = crate::rtl::display_text(&self.row_label(e, ext_display, renamed.as_ref()));
         // the mark of a compared split tab (Shift+F2) in the cell's own space, beside the name: in a corner it covered the name or
         // the picture (issue 1889). Only a Photos picture, which fills its whole cell, keeps it in the corner (see `finish_cell`).
-        let mark = g.compare_marks.as_ref().and_then(|m| self.compare_mark_of(m, ei)).map(|m| compare::badge(m, vi));
+        let mark = g.compare_marks.as_ref().and_then(|m| self.compare_mark_of(m, ei)).map(|m| compare::badge(m, vi))
+            .or_else(||self.revisions.get(&ei).map(|v|div().id(("revisions",vi)).rounded_md().bg(p.selection).text_color(p.accent).px_1().text_xs().child(format!("×{}",v.len()))));
         let beside_name = |label: AnyElement, mark: Option<Stateful<Div>>| -> AnyElement {
             match mark {
                 // (the name's own width, so that the mark and the name are centred together under the picture)
@@ -6319,7 +6350,22 @@ impl FolderView {
         let list_check = (show_checkboxes && style == GridStyle::List).then(|| self.selection_check(vi, selected, "cellgrp", &p, cx));
         let corner_check = (show_checkboxes && !renaming_here && style != GridStyle::List).then(|| self.selection_check(vi, selected, "cellgrp", &p, cx));
         // (the rename box replaces the name line; the picture stays where it was: it was an empty box, discussion 610)
-        let base = if style != GridStyle::Tiles && renaming_here {
+        let base = if studio_tile && !renaming_here {
+            let media=(g.row_h-px(68.)).min(tile_w*0.72);
+            let w=tile_w-px(18.);
+            let picture=div().w(w).h(media).flex_shrink_0().rounded(px(9.)).relative()
+                .overflow_hidden().flex().items_center().justify_center().bg(p.tile_bg)
+                .child(match studio_image{
+                    Some(im) if is_thumb&&!e.is_dir()=>img(im).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+                    Some(im)=>img(im).size(px(72.)).object_fit(ObjectFit::Contain).into_any_element(),
+                    None=>visual,
+                }).when_some(tag_dot,|d,c|d.child(crate::tags::corner_dot(c,p.card_bg)));
+            let meta=if e.is_dir(){format::date(e.modified_ms)}else{format!("{}  ·  {}",format::size(e.size),format::date(e.modified_ms))};
+            v_flex().px(px(8.)).py(px(6.)).gap(px(5.)).w_full().items_start()
+                .child(picture)
+                .child(h_flex().w(w).gap_1().child(div().flex_1().min_w_0().whitespace_nowrap().text_ellipsis().child(name_text.to_string())).children(mark))
+                .child(div().text_size(px(11.)).text_color(p.text_secondary).child(meta))
+        } else if style != GridStyle::Tiles && renaming_here {
             // the rename box replaces the name line
             let inp = self.renaming.as_ref().map(|(_, i)| i.clone()).unwrap();
             let icon_box = if style == GridStyle::Cards { visual_px + px(4.) } else { visual_px };

@@ -973,6 +973,7 @@ pub(crate) fn start_mark(step: &str) {
 }
 
 pub fn main() {
+    rf_win::thumbs::set_blend_reader(rf_archive::blender::preview);
     // `--delete-shared-desktop <path>...`: the elevated copy that deletes items of the Public Desktop after Windows' administrator
     // prompt, and nothing else: before the wait for an older copy and every other start-up step (see rf_win::desktop::shared_delete)
     if std::env::args().nth(1).as_deref() == Some(rf_win::desktop::shared_delete::ARG) {

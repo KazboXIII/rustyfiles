@@ -289,6 +289,8 @@ pub fn acquire(message: &str) -> Role {
 pub fn instance_name() -> String {
     match std::env::var("RUSTYFILES_INSTANCE") {
         Ok(n) if !n.is_empty() => format!("rustyfiles-{n}"),
+        // The portable Studio fork must not forward a window to the older release during an upgrade.
+        _ if std::env::current_exe().ok().is_some_and(|p|p.components().any(|v|v.as_os_str().eq_ignore_ascii_case("RustyFiles Studio"))) => "rustyfiles-kaz-studio".to_string(),
         _ => "rustyfiles".to_string(),
     }
 }

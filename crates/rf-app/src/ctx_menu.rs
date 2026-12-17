@@ -816,6 +816,9 @@ impl FolderView {
         if mp.select {
             v.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, true, self.is_compared(), cx)));
         }
+        if !in_archive && crate::settings::studio_enabled() && !items.is_empty() {
+            v.push(Item::action(t!("K3 taslağı"),icon(L::SquareTerminal),act(me,|_,_,cx|cx.emit(FolderEvent::StudioDraft))));
+        }
         if full && mp.shelf && !in_archive {
             let shelf_items = items.to_vec();
             v.push(Item::action(t!("Rafa ekle"), icon(L::Inbox), act(me, move |_, _, cx| cx.emit(FolderEvent::AddToShelf(shelf_items.clone())))).hint(crate::keymap_editor::menu_keys("Ctrl+Shift+S", cx)));

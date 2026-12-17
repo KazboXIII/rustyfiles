@@ -233,7 +233,7 @@ pub fn has_sure_thumbnail(e: &Entry) -> bool {
         return false;
     }
     matches!(category(e), Category::Image | Category::Video | Category::Pdf)
-        || matches!(&*e.ext, "docx" | "pptx" | "xlsx" | "psd" | "blend" | "3mf" | "stl" | "glb")
+        || matches!(&*e.ext, "docx" | "pptx" | "xlsx" | "psd" | "psb" | "blend" | "max" | "ma" | "mb" | "c4d" | "fbx" | "usd" | "usdc" | "usda" | "3mf" | "stl" | "glb")
         || rf_win::design::is_design_ext(&e.ext)
 }
 
