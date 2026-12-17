@@ -201,12 +201,47 @@ pub fn stand_in(is_dir: bool, ext: &str) -> std::path::PathBuf {
     })
 }
 
+type BlendRead = fn(&Path) -> Option<(u32,u32,Vec<u8>)>;
+static BLEND_READ: std::sync::OnceLock<BlendRead> = std::sync::OnceLock::new();
+pub fn set_blend_reader(read: BlendRead) { let _ = BLEND_READ.set(read); }
+
+/// Prefer an artist's sibling preview or render for formats with no reliable shell thumbnail.
+/// This runs on the thumbnail worker. Never ask the shell to open a scene.
+pub fn creative_picture(path:&Path, size:u32) -> Option<Bgra> {
+    use std::os::windows::fs::MetadataExt;
+    let ext=path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(),"max"|"ma"|"mb"|"blend"|"psd"|"psb"|"ai"|"c4d"|"fbx"|"usd"|"usdc"|"usda") {return None}
+    if path.to_string_lossy().starts_with(r"\\") || std::fs::metadata(path).ok()?.file_attributes() & 0x401400 != 0 { return None }
+    for suffix in ["preview.png","preview.jpg","png","jpg","webp"] {
+        let side=path.with_extension(suffix);
+        let Ok(meta)=side.symlink_metadata() else {continue};
+        if !meta.is_file() || meta.len()>64<<20 || meta.file_attributes()&0x401400!=0 {continue}
+        let Ok(mut reader)=image::ImageReader::open(side) else {continue};
+        let mut limits=image::Limits::default();
+        limits.max_alloc=Some(128<<20);
+        limits.max_image_width=Some(16384);
+        limits.max_image_height=Some(16384);
+        reader.limits(limits);
+        if let Ok(img)=reader.decode(){
+            return Some(crate::look::decode::bgra_within(img.thumbnail(size,size).to_rgba8(),size))
+        }
+    }
+    if ext=="blend" {
+        let (w,h,data)=BLEND_READ.get()?(path)?;
+        let mut img=image::RgbaImage::from_raw(w,h,data)?;
+        image::imageops::flip_vertical_in_place(&mut img);
+        return Some(crate::look::decode::bgra_within(img,size))
+    }
+    None
+}
+
 pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     if path.starts_with(stand_in_dir()) && !path.exists() {
         let _ = std::fs::create_dir_all(stand_in_dir());
         let _ = if path.file_name().is_some_and(|n| n == "folder") { std::fs::create_dir(path) } else { std::fs::write(path, b"") };
     }
     if matches!(kind, Kind::Thumbnail) {
+        if let Some(b) = creative_picture(path,size) {return Ok(b)}
         if let Some(b) = design_thumbnail(path, size) {
             return Ok(b);
         }

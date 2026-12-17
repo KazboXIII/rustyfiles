@@ -4,6 +4,7 @@ pub mod cliphist;
 pub mod ical;
 pub mod addrcmd;
 pub mod entry;
+pub mod versions;
 pub mod filediff;
 pub mod format;
 pub mod history;

@@ -47,6 +47,7 @@
 //! * Symbolic / hard links inside archives are skipped (counted in [`ExtractStats::skipped`]).
 //! * File modification times are restored; directory times are not.
 
+pub mod blender;
 mod names;
 mod timeconv;
 mod convert;
