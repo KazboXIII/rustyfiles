@@ -3,6 +3,8 @@
 use super::*;
 #[path="studio_compare.rs"]
 mod compare;
+#[path="studio_phone.rs"]
+mod phone;
 use crate::folder_view::GridStyle;
 use crate::settings::Settings;
 use serde::{Deserialize,Serialize};
@@ -10,6 +12,7 @@ use std::{sync::Arc,collections::HashMap,time::Duration};
 
 #[derive(Default)]
 pub(super) struct Desk {
+    phone: phone::PhonePanel,
     selected: Option<(PathBuf,i64,u64)>,
     picture: Option<Proof>,
     loading: bool,
@@ -338,6 +341,8 @@ impl Workspace{
                     })))
                 .child(chip("studio-watch",if self.studio.watching.is_some(){format!("● {}  {}",t!("Renderlar"),self.studio.total)}else{t!("Renderlar").to_string()},self.studio.panel==2||self.studio.watching.is_some(),p)
                     .on_click(cx.listener(|ws,_,_,cx|ws.studio_panel(2,cx))))
+                .child(chip("studio-phone",if self.studio.phone.busy(){t!("Telefona gönderiliyor…")}else{t!("Telefona gönder")},self.studio.panel==5,p)
+                    .on_click(cx.listener(|ws,_,_,cx|ws.show_phone(cx))))
                 .child(chip("studio-k3","K3",self.studio.panel==3,p)
                     .on_click(cx.listener(|ws,_,_,cx|ws.studio_panel(3,cx))))
                 .when_some(path,|d,path|d.child(chip("studio-term","Inalterm",false,p)
@@ -369,7 +374,7 @@ impl Workspace{
         self.update_proof(target.as_ref().filter(|(_,e)|!e.is_dir()&&!e.is_cloud_placeholder()&&panel==0)
             .map(|(path,e)|(path.clone(),e.modified_ms,e.size)),cx);
         let mut box_=v_flex().id("studio-scroll").flex_1().min_h_0().w_full().overflow_y_scroll().gap_2().px_3().py_2();
-        let head=match panel {1=>t!("Projeler"),2=>t!("Renderlar"),3=>t!("K3 taslağı"),4=>t!("Sürümler"),_=>t!("İncele")};
+        let head=match panel {1=>t!("Projeler"),2=>t!("Renderlar"),3=>t!("K3 taslağı"),4=>t!("Sürümler"),5=>t!("Telefona gönder"),_=>t!("İncele")};
         if !self.studio.note.is_empty(){box_=box_.child(div().text_xs().text_color(p.danger).child(self.studio.note.clone()))}
         if panel==1{
             box_=box_.child(chip("save-studio",t!("Çalışma alanını kaydet"),true,p).on_click(cx.listener(|ws,_,w,cx|ws.save_studio(w,cx))))
@@ -417,6 +422,8 @@ impl Workspace{
                 }
                 for path in selection.iter().take(30){box_=box_.child(hint(title(path),p));}
             }
+        }else if panel==5{
+            box_=box_.child(self.phone_view(selection,p,cx));
         }else if panel==4{
             box_=box_.child(hint(t!("En yüksek sürüm görünür. Tümünü göstermek için bir dosya seçin."),p));
             if groups.is_empty(){box_=box_.child(hint(t!("Örnek: Coast_v01.png, Coast_v02.png"),p));}

@@ -12,6 +12,7 @@
 
 mod discovery;
 mod identity;
+pub mod localsend;
 mod proto;
 mod tls;
 mod transfer;

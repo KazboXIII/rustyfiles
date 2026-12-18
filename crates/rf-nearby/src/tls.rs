@@ -76,6 +76,26 @@ fn transport() -> Arc<quinn::TransportConfig> {
     Arc::new(t)
 }
 
+// LocalSend devices use self-signed certificates. The caller checks the
+// receiver fingerprint immediately after TLS and before writing any request.
+pub(crate) fn localsend_client(me: &Identity) -> anyhow::Result<rustls::ClientConfig> {
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCert::new()))
+        .with_client_auth_cert(vec![me.cert.clone()], me.key())?;
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tls)
+}
+
+#[cfg(test)]
+pub(crate) fn test_receiver(me: &Identity) -> anyhow::Result<rustls::ServerConfig> {
+    Ok(rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_client_cert_verifier(Arc::new(AnyCert::new()))
+        .with_single_cert(vec![me.cert.clone()], me.key())?)
+}
+
 pub fn server_config(me: &Identity) -> anyhow::Result<quinn::ServerConfig> {
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
