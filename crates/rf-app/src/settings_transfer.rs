@@ -43,6 +43,7 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "session_tab_marks",
     "session_active",
     "saved_sessions",
+    "studio_projects",
     "dialog_folders",
     "dock_weather_city",
     // (a calendar feed's address often carries the account's private token: it must not travel in a file meant to be shared)
@@ -161,6 +162,7 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.session_tab_marks = old.session_tab_marks.clone();
                 s.session_active = old.session_active;
                 s.saved_sessions = old.saved_sessions.clone();
+                s.studio_projects = old.studio_projects.clone();
                 s.search_history = old.search_history.clone();
                 s.dialog_folders = old.dialog_folders.clone();
                 s.dock_weather_city = old.dock_weather_city.clone();
@@ -256,6 +258,19 @@ show_hidden = true",
         )
         .unwrap();
         assert!(!back.contains("Startup"));
+    }
+
+    #[test]
+    fn studio_workspaces_stay_local_while_the_view_switch_travels() {
+        let raw = "studio_view = true\nstudio_projects = ['D:/Private']\n";
+        let table: toml::Table = toml::from_str(raw).unwrap();
+        let exported = export_text(&table, false, r"C:\Users\Me").unwrap();
+        let (imported, _) = import_text(raw, r"C:\Users\Me").unwrap();
+        for text in [exported, imported] {
+            let parsed: toml::Table = toml::from_str(&text).unwrap();
+            assert!(!parsed.contains_key("studio_projects"));
+            assert_eq!(parsed["studio_view"].as_bool(), Some(true));
+        }
     }
 
     #[test]

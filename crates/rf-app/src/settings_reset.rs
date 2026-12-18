@@ -53,6 +53,8 @@ const KEEP_ALWAYS: &[&str] = &[
 /// picker dialogs' remembered size and pane, the last search's globe position, and the sidebar click's own memory
 /// (`sidebar_folded`: "not a choice of Settings", the struct says so).
 const KEEP_PRIVATE: &[&str] = &[
+    // Studio workspaces include local paths, tab selections and render watches.
+    "studio_projects",
 
     "dialog_folders", "dialog_last_folders", "dock_weather_city", "ferry_inbox", "ferry_name", 
     "picker_preview_open", "picker_search_everywhere", "picker_size", "props_size", 
@@ -197,7 +199,8 @@ const FIELD_NAMES: &[&str] = &[
     "statusbar_media_duration", "sync_layout", "default_sort", "default_sort_desc", "default_sort_then", 
     "default_group", "folders_first", "files_first", "columns", "show_system_files", 
     "show_dot_files", "show_thumbnails", "list_thumbnails", "windows_placeholder_icons", 
-    "windows_preview_icons", "bookmarks_bar", "bookmarks_live_drag", "bookmarks_bar_tab_height", 
+    "windows_preview_icons", "bookmarks_bar", "studio_view", "studio_projects",
+    "bookmarks_live_drag", "bookmarks_bar_tab_height",
     "show_overlays", "show_checkboxes", "state_api", "single_click", "open_folders_in_new_tab", 
     "confirm_delete", "delete_to_bin", "warn_extension_change", "fix_name_characters", 
     "rename_several_in_place", "select_on_hover", "tabs_fit_names", "list_columns_first", 
@@ -257,7 +260,7 @@ const FIELDS_ON: &[(Sub, &[&str])] = &[
     (Sub::GeneralSeasonal, &["seasonal_decor"]),
     (Sub::AppearanceTheme, &["accent_color", "app_icon", "backdrop", "background_image", "background_opacity", "font", "hg_freeze_behind", "hg_frost", "hg_refraction", "hg_saturation", "hg_surface", "hg_tint", "icon_theme", "icon_theme_pack", "menu_material", "solid_cleartype", "text_percent", "theme", "theme_folder", "tint"]),
     (Sub::AppearanceWindow, &["animations", "compact_menus", "compact_window", "explorer_metrics", "scrollbar_always", "show_scrollbar", "show_statusbar", "statusbar_media_duration", "windows_file_explorer_theme"]),
-    (Sub::AppearanceBars, &["bookmarks_bar", "bookmarks_bar_tab_height", "bookmarks_live_drag", "command_bar_height", "commandbar_on_home", "commandbar_on_home_explorer_look", "commandbar_over_list", "show_toolbar", "toolbar_accent_icons", "toolbar_commands", "toolbar_extra", "toolbar_hidden", "toolbar_icon_size", "toolbar_look", "toolbar_order", "toolbar_right_order", "toolbar_windows_icons"]),
+    (Sub::AppearanceBars, &["bookmarks_bar", "bookmarks_bar_tab_height", "bookmarks_live_drag", "command_bar_height", "commandbar_on_home", "commandbar_on_home_explorer_look", "commandbar_over_list", "show_toolbar", "studio_view", "toolbar_accent_icons", "toolbar_commands", "toolbar_extra", "toolbar_hidden", "toolbar_icon_size", "toolbar_look", "toolbar_order", "toolbar_right_order", "toolbar_windows_icons"]),
     (Sub::AppearanceSidebar, &["hidden_drives", "hidden_places", "pinned", "recycle_pin_position", "show_libraries", "sidebar_compact", "sidebar_drive_bars", "sidebar_drive_free", "sidebar_drive_space", "sidebar_extra_compact", "sidebar_hidden", "sidebar_medium", "sidebar_network_drives_apart", "sidebar_open", "sidebar_rail", "sidebar_recycle_place", "sidebar_text_percent", "sidebar_tree", "sidebar_tree_follow", "sidebar_user_folders", "sidebar_width", "sidebar_windows_icons"]),
     (Sub::AppearanceHome, &["home_hidden", "home_split_drives", "recent_arrivals"]),
     (Sub::Tabs, &["ctrl_9_last_tab", "ctrl_number_tabs", "focus_new_tab", "last_tab_close", "launch_in_new_window", "new_tab_address", "new_tab_folder", "new_tab_opens", "pages_in_new_tab", "sessions_in_this_window", "tab_close_buttons", "tab_shows_path", "tab_terminal_button", "tabs_fit_names", "tabs_reach_top"]),
@@ -322,6 +325,26 @@ mod tests {
         let table = toml::Table::try_from(Settings::default()).unwrap();
         let renamed: Vec<&str> = table.keys().map(String::as_str).filter(|k| !FIELD_NAMES.contains(k)).collect();
         assert!(renamed.is_empty(), "keys of the default's table that FIELD_NAMES does not name (a serde rename?): {renamed:?}");
+    }
+
+    #[test]
+    fn studio_view_resets_with_the_toolbar_but_saved_workspaces_survive() {
+        let mut s = Settings::default();
+        let projects = vec![r#"{"name":"Campaign","tabs":["D:/Assets"]}"#.to_string()];
+        s.studio_projects = projects.clone();
+        assert!(!changed_all(&s).contains(&"studio_projects"));
+        for all in [false, true] {
+            s.studio_view = !Settings::default().studio_view;
+            assert!(changed_on(&s, Sub::AppearanceBars).contains(&"studio_view"));
+            assert!(changed_all(&s).contains(&"studio_view"));
+            if all {
+                reset_all_fields(&mut s);
+            } else {
+                reset_fields(&mut s, Sub::AppearanceBars);
+            }
+            assert_eq!(s.studio_view, Settings::default().studio_view);
+            assert_eq!(s.studio_projects, projects);
+        }
     }
 
     /// A reset puts a page's fields back and leaves the rest: a field of another page, and the language, stay.
