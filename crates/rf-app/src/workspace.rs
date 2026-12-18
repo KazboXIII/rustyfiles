@@ -36,6 +36,7 @@ mod sidebar_groups_view;
 mod bookmarks_bar;
 #[path = "studio.rs"]
 mod studio;
+pub(crate) use studio::theme_colors as studio_colors;
 
 /// Payload while a pinned sidebar entry is dragged (reordering).
 #[derive(Clone)]
@@ -207,7 +208,7 @@ fn reorder_snapped_tab(snap: &mut SnappedTab, cursor_x: i32, cx: &mut App) {
         ws.update(cx, |ws, cx| {
             let pinned = ws.tabs.iter().take_while(|t| t.pinned).count();
             let scroll_x = f32::from(ws.tab_scroll.offset().x);
-            let slot = tab_snap_slot_from_widths(rel_x, &ws.tab_widths, Some(snap.tab_ix), pinned, scroll_x);
+            let slot = tab_snap_slot_from_widths(ws.studio_tab_x(rel_x, cx), &ws.tab_widths, Some(snap.tab_ix), pinned, scroll_x);
             if slot != snap.tab_ix && snap.tab_ix < ws.tabs.len() && slot < ws.tabs.len() {
                 ws.move_tab(snap.tab_ix, slot, w, cx);
                 snap.tab_ix = slot;
@@ -499,7 +500,7 @@ fn show_tab_drag_popup(
                                         let before = ws.tabs.len();
                                         let pinned_cnt = ws.tabs.iter().take_while(|t| t.pinned).count();
                                         let scroll_x = f32::from(ws.tab_scroll.offset().x);
-                                        let want_slot = tab_snap_slot_from_widths(rel_x, &ws.tab_widths, None, pinned_cnt, scroll_x);
+                                        let want_slot = tab_snap_slot_from_widths(ws.studio_tab_x(rel_x, cx), &ws.tab_widths, None, pinned_cnt, scroll_x);
                                         ws.open_tab(loc_clone, w, cx);
                                         // Snap in at full size: the new-tab grow-from-28px animation looks choppy while dragging across slots.
                                         ws.tab_anim = None;
@@ -2062,7 +2063,12 @@ impl Workspace {
             let s = cx.global::<crate::settings::Settings>();
             // a file dialog keeps its own preview state (`picker_preview_open`)
             if this.picker.is_none() {
-                this.preview_open = s.preview_open;
+                if !s.studio_view || this.compact.is_some() {
+                    this.preview_open = s.preview_open;
+                } else if !this.studio.active {
+                    this.preview_open = true;
+                }
+                this.studio.active = s.studio_view;
                 if this.sidebar_rail != s.sidebar_rail {
                     this.sidebar_rail = s.sidebar_rail;
                     this.rail_peek = [false; 2];
@@ -2144,8 +2150,8 @@ impl Workspace {
             ops,
             preview,
             quick_look: None,
-            preview_open: prefs.preview_open,
-            studio: studio::Desk::default(),
+            preview_open: prefs.studio_view || prefs.preview_open,
+            studio: studio::Desk::new(prefs.studio_view),
             preview_no_room: false,
             shelf,
             shelf_open: false,
@@ -2294,7 +2300,19 @@ impl Workspace {
             crate::settings::update(cx, |s| s.picker_preview_open = v);
             cx.notify();
         } else {
-            crate::settings::update(cx, |s| s.preview_open = v);
+            if self.studio_active(cx) {
+                if matches!(self.active_tab().read(cx).location(), Location::Home) {
+                    self.studio.home_inspector = !self.studio.home_inspector;
+                    self.preview_open = true;
+                } else if self.viewport_w < 850. {
+                    self.studio.narrow_inspector = !self.studio.narrow_inspector;
+                    self.preview_open = true;
+                } else { self.preview_open = v; }
+                self.studio.panel = 0;
+                cx.notify();
+            } else {
+                crate::settings::update(cx, |s| s.preview_open = v);
+            }
         }
     }
 
@@ -3425,11 +3443,15 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Boşluk: DirectLook'a (ayrı süreç) aç/kapat iletisi. DirectLook kapalıyken bir şey yapmaz.
+    /// Studio can show a local preview even when the standalone DirectLook helper is disabled.
     fn toggle_quick_look(&mut self, cx: &mut Context<Self>) {
         use std::sync::atomic::Ordering;
         // Settings › DirectLook › "Space opens QuickLook": the file goes to QuickLook. A file
         // inside an archive is extracted first so QuickLook gets a real copy (issue 2998).
+        if self.quick_look.is_some() {
+            self.close_quick_look(cx);
+            return;
+        }
         let settings = cx.global::<crate::settings::Settings>();
         if settings.space_quicklook {
             match self.active_tab().read(cx).preview_target() {
@@ -3447,6 +3469,11 @@ impl Workspace {
             return;
         }
         if !cx.global::<crate::settings::Settings>().directlook_enabled {
+            if self.studio_active(cx) && self.active_tab().read(cx).preview_target().is_some() {
+                let images = self.images.clone();
+                self.quick_look = Some(cx.new(|cx| Preview::new(images, cx)));
+                cx.notify();
+            }
             return;
         }
         let open = crate::folder_view::QUICK_LOOK_OPEN.load(Ordering::Relaxed);
@@ -3536,6 +3563,8 @@ impl Workspace {
         if let Some(ql) = self.quick_look.take() {
             // release the hosted preview window before the pane takes it back
             ql.update(cx, |pv, _| pv.set_occluded(true));
+            cx.notify();
+            return;
         }
         crate::folder_view::QUICK_LOOK_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
         cx.notify();
@@ -4467,7 +4496,7 @@ impl Workspace {
             })
             .collect();
         let pinned_total: f32 = self.tabs.iter().zip(&pinned_ws).filter(|(t, _)| t.pinned).map(|(_, w)| w + 4.).sum();
-        let strip = (self.viewport_w - 150. - TITLEBAR_LEAD - 40. - pinned_total).max(120.);
+        let strip = (self.viewport_w - self.studio_left(cx) - 150. - TITLEBAR_LEAD - 40. - pinned_total).max(120.);
         let n = (self.tabs.len() - pinned_n).max(1) as f32;
         let tab_w = ((strip - 4.) / n - 4.).clamp(TAB_MIN_W, TAB_MAX_W);
         // Settings > Appearance > "Tabs as wide as their names" (issue 119): each tab its measured name plus its icon and buttons, within
@@ -4484,7 +4513,7 @@ impl Workspace {
         let mut tab_claimed = false;
         let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         // Windows' pictures on the tabs whenever the sidebar shows them, so a tab matches its folder there (issue 1211)
-        let windows_icons = windows_theme || cx.global::<crate::settings::Settings>().sidebar_windows_icons;
+        let windows_icons = !self.studio_active(cx) && (windows_theme || cx.global::<crate::settings::Settings>().sidebar_windows_icons);
         // Maximized: the strip above the tabs is theirs (Settings > "Tabs reach the top of the screen"), so the pointer thrown to the top
         // edge lands on a tab, as in browsers. How high that strip is: the row's height less the tab and the 2 px under it.
         let reach_top = window.is_maximized() && cx.global::<crate::settings::Settings>().tabs_reach_top;
@@ -4513,7 +4542,7 @@ impl Workspace {
                 None
             };
             let windows_home_tab = windows_icons && matches!(&location, Location::Home);
-            let term_dir = tab_terminal.then(|| tab_terminal_dir(&location)).flatten().filter(|_| !pinned);
+            let term_dir = (tab_terminal && !self.studio_active(cx)).then(|| tab_terminal_dir(&location)).flatten().filter(|_| !pinned);
             let path_title: Option<SharedString> = tab_dir.as_ref().filter(|_| tab_path && custom.is_none()).map(|d| d.display().to_string().into());
             // A dual-pane tab shows both panes' folders, left pane first ("ebooks | Children of Time"), instead of only the focused
             // pane's (issue 915). With "the folder's path on tabs" on, both panes' paths are shown, cut at the end.
@@ -4555,7 +4584,7 @@ impl Workspace {
             };
             rendered_tab_widths.push(tab_w);
             let active = i == self.active;
-            let tab_h = if self.tab_lens { 32. } else { 28. };
+            let tab_h = if self.studio_active(cx) { 40. } else if self.tab_lens { 32. } else { 28. };
             let drag = TabDrag {
                 ix: i,
                 title: shown.clone(),
@@ -4596,6 +4625,8 @@ impl Workspace {
                     .when(self.tab_lens, |d| d.rounded_t(theme::RADIUS))
                     .when(!self.tab_lens, |d| d.rounded(theme::RADIUS).mb(px(2.)))
                     .text_sm()
+                    .when(self.studio_active(cx), |d| d.text_size(px(13.)).mb_0().rounded_none().rounded_t(px(10.))
+                        .when(active, |d| d.border_1().border_b_0().border_color(p.divider).font_weight(FontWeight::SEMIBOLD)))
                     // while the tab moves (tabs open or close beside it, the window is resized) the scene paints the fill itself: the
                     // engine's lens would trail the tab (see glass::LensPhase)
                     .when(active && (tab_lens.is_none() || crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_TAB) != crate::glass::LensPhase::Rest), |d| d.bg(p.tab_active))
@@ -4927,7 +4958,7 @@ impl Workspace {
         };
 
         TitleBar::new()
-            .h(theme::titlebar_h())
+            .h(if self.studio_active(cx) { px(50.) } else { theme::titlebar_h() })
             .bg(p.titlebar_bg)
             .border_color(gpui_kit::transparent_black())
             .child(
@@ -4935,11 +4966,11 @@ impl Workspace {
                     .h_full()
                     // explicit width: the component's title bar never shrinks its content, so
                     // many tabs would push the window buttons off-screen (min/max/close ~140 px)
-                    .w(px((self.viewport_w - vtab_w - 150.).max(200.)))
+                    .w(px((self.viewport_w - self.studio_left(cx) - vtab_w - 150.).max(200.)))
                     .min_w_0()
                     .overflow_hidden()
                     .items_end()
-                    .child(
+                    .when(self.studio_left(cx) == 0., |d| d.child(
                         // sidebar toggle in the corner (Files has the pane button here, no app name)
                         // centered over the Back button below (title bar pads 12 px, the nav row 8 px)
                         h_flex().flex_shrink_0().w(px(TITLEBAR_LEAD)).h_full().items_end().child(
@@ -4961,10 +4992,12 @@ impl Workspace {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, window, cx| this.tab_actions_menu(window, cx))),
                         ),
-                    )
+                    ))
                     .children(session_label)
                     .children(tabs)
-                    .children(new_tab),
+                    .children(new_tab)
+                    .when(self.studio_active(cx), |d| d.child(div().flex_1())
+                        .child(self.studio_top_actions(p, cx))),
             )
     }
 
@@ -6125,7 +6158,8 @@ impl Workspace {
     /// commands, like Files) and the Status Center button.
     fn render_toolbar(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let popups_open = self.popups_open(cx);
-        let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+        let studio = self.studio_active(cx);
+        let explorer_look = studio || cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let tab = self.active_tab().read(cx);
         let can_back = tab.history.can_back();
         let can_fwd = tab.history.can_forward();
@@ -6219,7 +6253,7 @@ impl Workspace {
             .when(!searching, |d| d.aria_description(loc.path().map(|p| p.display().to_string()).unwrap_or_else(|| crate::i18n::td(&loc.title()).to_string())))
             .flex_1()
             .min_w(px(160.))
-            .h(px(if explorer_look { 40. } else { 36. }))
+            .h(px(if studio { 34. } else if explorer_look { 40. } else { 36. }))
             .mx_1()
             .pl_2()
             .pr_1()
@@ -6227,7 +6261,7 @@ impl Workspace {
             .items_center()
             .when(explorer_look, |d| d.rounded(theme::RADIUS))
             .when(!explorer_look, |d| d.rounded_full())
-            .bg(if cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(p.content_bg, p.accent, theme::accent_wash_amount(p)) } else { p.content_bg })
+            .bg(if studio { p.sidebar_bg } else if cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(p.content_bg, p.accent, theme::accent_wash_amount(p)) } else { p.content_bg })
             .border_1()
             .border_color(if focused { p.accent } else { p.border })
             .relative()
@@ -6274,10 +6308,12 @@ impl Workspace {
                     cx.notify();
                 }))
             })
-            .child(mode_btn("omni-cmd", L::SquareChevronRight, self.palette.is_some(), "Komut paleti  (Ctrl+Shift+P)", cx, |this, window, cx| {
+            .when(!studio, |d| d.child(mode_btn("omni-cmd", L::SquareChevronRight, self.palette.is_some(), "Komut paleti  (Ctrl+Shift+P)", cx, |this, window, cx| {
                 this.toggle_command_palette(window, cx)
-            }))
-            .child(mode_btn("omni-search", L::Search, searching, "Ara  (Ctrl+F)", cx, |this, window, cx| this.enter_search(window, cx)))
+            })))
+            .when(!studio || self.viewport_w < 800., |d| d.child(mode_btn("omni-search", L::Search, searching, "Ara  (Ctrl+F)", cx, |this, window, cx| this.enter_search(window, cx))))
+            .when(studio, |d| d.child(mode_btn("omni-refresh", L::RotateCw, false, "Yenile", cx,
+                |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx)))))
             .on_click(cx.listener(|this, _, window, cx| {
                 if !this.editing_address && !this.search_mode {
                     this.begin_address_edit(window, cx);
@@ -6285,10 +6321,11 @@ impl Workspace {
             }));
 
         h_flex()
-            .h(px(theme::address_row_h(explorer_look)))
+            .h(px(if studio { 54. } else { theme::address_row_h(explorer_look) })).flex_shrink_0()
             .when(explorer_look, |d| d.bg(p.address_bg))
             .px_2()
-            .gap(if explorer_look { px(16.) } else { px(4.) })
+            .gap(if studio { px(2.) } else if explorer_look { px(16.) } else { px(4.) })
+            .when(studio, |d| d.bg(p.content_bg).border_t_1().border_color(p.divider).pl(px(15.)))
             .items_center()
             .child(
                 div()
@@ -6303,9 +6340,10 @@ impl Workspace {
                     .child(self.nav_button("fwd", L::ArrowRight, can_fwd, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx)))),
             )
             .child(self.nav_button("up", L::ArrowUp, can_up, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.up(cx))))
-            .child(self.nav_button("refresh", L::RotateCw, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
+            .when(!studio, |d| d.child(self.nav_button("refresh", L::RotateCw, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx)))))
             .child(omnibar)
-            .child(crate::status_center::render_button(&self.ops, p, cx))
+            .when(studio, |d| d.child(self.studio_navigation(p, cx)))
+            .when(!studio, |d| d.child(crate::status_center::render_button(&self.ops, p, cx)))
             // Settings as a button of its own (in place of the sidebar's row, when asked for): beside the Status Center, in the row
             // that every page has. On the command bar it was gone wherever the bar is not drawn (Home, the Recycle Bin, Settings
             // itself) and with the bar switched off, and the sidebar's row was gone too (issue 399).
@@ -6951,7 +6989,8 @@ impl Workspace {
         let drop_bg = p.selection;
         // (the row fills the box; its own width, measured as it is laid out, is the room the segments have)
         let room = self.crumb_room.clone();
-        let mut row = h_flex().flex_1().min_w_0().relative().gap_0p5().items_center().text_sm().overflow_hidden().child(
+        let mut row = h_flex().flex_1().min_w_0().relative().gap_0p5().items_center().text_sm()
+            .when(self.studio_active(cx), |d| d.text_size(px(12.5))).overflow_hidden().child(
             canvas(
                 move |bounds, window, _| {
                     let w = f32::from(bounds.size.width);
@@ -7302,7 +7341,8 @@ impl Workspace {
         let drop_bg = p.selection;
         let drop_border = p.accent;
         // on the rail only the icon; hovering the rail opens the full sidebar over the content
-        let rail = self.sidebar_rail;
+        let studio = self.studio_active(cx);
+        let rail = !studio && self.sidebar_rail;
         // a pinned place takes dragged folders at its top or bottom edge as new pins there (a line shows where)
         let pin_row = pin_indicator && !rail;
         let insert_here = drop_dir.as_ref().filter(|_| pin_row).and_then(|dir| {
@@ -7313,7 +7353,7 @@ impl Workspace {
         let metrics = crate::settings::explorer_metrics();
         let icon_px = if rail { 18. } else { 16. };
         let req_px = crate::image_cache::ICON_PX;
-        let themed = if !matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop) {
+        let themed = if studio || !matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop) {
             None
         } else if let Some(path) = target.path().filter(|p| should_probe_sidebar_path(p)) {
             let dir = path.parent().unwrap_or_else(|| std::path::Path::new(""));
@@ -7355,7 +7395,7 @@ impl Workspace {
             let b = s.as_bytes();
             (b.len() <= 3 && b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()).then(|| (b[0] as char).to_ascii_uppercase())
         });
-        let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+        let windows_theme = !studio && cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let (compact, medium, extra_compact, text_percent) = {
             let s = cx.global::<crate::settings::Settings>();
             (s.sidebar_compact || s.sidebar_extra_compact, s.sidebar_medium && !s.sidebar_compact && !s.sidebar_extra_compact, s.sidebar_extra_compact, s.sidebar_text_percent)
@@ -7397,7 +7437,7 @@ impl Workspace {
         let eject_id = id.clone();
         let eject_hover = p.pressed;
         // Windows' own pictures: the Explorer look's, or the other look's with its switch on (issue 1211)
-        let windows_icons = windows_theme || cx.global::<crate::settings::Settings>().sidebar_windows_icons;
+        let windows_icons = !studio && (windows_theme || cx.global::<crate::settings::Settings>().sidebar_windows_icons);
         let windows_home = windows_icons && matches!(&target, Location::Home);
         let recycle_icon_watch = windows_icons && matches!(&target, Location::RecycleBin);
         let shell_icon = if windows_icons {
@@ -7458,7 +7498,9 @@ impl Workspace {
                 if metrics { d.text_size(px(12. * text_scale)) } else { d.text_size(px(14. * text_scale)).line_height(px((20. * text_scale).round())) }
             })
             .relative()
-            .when(fluent, |d| d.bg(p.selection).child(theme::selection_pill(p)))
+            .when(studio, |d| d.min_h(px(34.)).px(px(12.)).gap(px(12.)).rounded(px(8.)).text_size(px(13.))
+                .when(active, |d| d.bg(p.selection).text_color(p.accent).font_weight(FontWeight::SEMIBOLD)))
+            .when(fluent && !studio, |d| d.bg(p.selection).child(theme::selection_pill(p)))
             // while the row moves (the sidebar scrolls) the scene paints the pill itself: the engine's lens would trail the row
             .when(lens_key.is_some() && crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_SIDEBAR) != crate::glass::LensPhase::Rest, |d| {
                 d.child(crate::glass::lens_stand_in(p.dark, if extra_compact { row_h } else { 32. }))
@@ -10054,7 +10096,9 @@ impl Render for Workspace {
             && !cx.global::<crate::settings::Settings>().picker_see_through
             && !matches!(cx.global::<crate::settings::Settings>().backdrop_in_use(), crate::settings::BackdropPref::Mica | crate::settings::BackdropPref::MicaAlt);
         let mut p = if picker_matte { p.matte() } else { p };
-        if self.picker.is_none() && cx.global::<crate::settings::Settings>().studio_view {
+        let studio_on = self.studio_active(cx);
+        if studio_on {
+            studio::load_font(cx);
             studio::theme_colors(&mut p);
         }
         // Mica / frame follow the app's theme, not only the system one (re-applied when either
@@ -10068,7 +10112,7 @@ impl Render for Workspace {
             prefs.show_toolbar,
             prefs.show_statusbar,
         );
-        let windows_theme = prefs.windows_file_explorer_theme;
+        let windows_theme = studio_on || prefs.windows_file_explorer_theme;
         let compact = prefs.compact_window;
         // Home and Settings have nothing to count: no empty strip at the bottom
         // where a running operation's progress is shown; a strip brings the status bar up on Home and Settings too
@@ -10090,7 +10134,7 @@ impl Render for Workspace {
         // (and it asks for no glass, Acrylic or tinted Mica of its own: the palette paints it; so does the pure black theme, whose
         // black must not let anything through)
         let black = crate::settings::theme_override() == crate::settings::ThemePref::Black;
-        let backdrop = if picker_matte || black { BackdropPref::Solid } else { backdrop };
+        let backdrop = if studio_on || picker_matte || black { BackdropPref::Solid } else { backdrop };
         if self.applied_backdrop != Some(backdrop) {
             let was_glass = self.applied_backdrop == Some(BackdropPref::Glass);
             self.applied_backdrop = Some(backdrop);
@@ -10167,7 +10211,7 @@ impl Render for Workspace {
         // drawn as before
         let titlebar = {
             let mut hp = p;
-            if cx.global::<crate::settings::Settings>().accent_active_tab {
+            if !studio_on && cx.global::<crate::settings::Settings>().accent_active_tab {
                 hp.tab_active = theme::wash(p.tab_active, p.accent, theme::accent_wash_amount(&p) * 2.);
             }
             self.render_titlebar(&hp, window, cx)
@@ -10179,9 +10223,9 @@ impl Render for Workspace {
             plus_claimed: self.plus_lens_claimed,
         };
         let toolbar = self.render_toolbar(&p, window, cx);
-        let studio_on = self.picker.is_none() && self.compact.is_none() && cx.global::<crate::settings::Settings>().studio_view;
+
         let studio_header = studio_on.then(||self.studio_header(&p,cx));
-        let studio_inspector = studio_on && self.preview_open && (self.viewport_w>=755. || self.studio.panel==5);
+        let studio_inspector = studio_on && self.studio_inspector_visible(cx);
         let studio_side = studio_inspector.then(||self.studio_sidebar(&p,cx));
         let studio_compare=if studio_inspector {self.studio_compare(window,&p,cx)} else {None};
         if !studio_on && self.studio.watching.is_some(){self.watch_renders(None,cx);}
@@ -10199,7 +10243,7 @@ impl Render for Workspace {
         };
         let show_commandbar = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin)
             || (on_home && matches!(self.active_tab().read(cx).location(), Location::Home));
-        let commandbar = (show_commandbar && show_toolbar).then(|| self.render_commandbar(&p, window, cx).into_any_element());
+        let commandbar = (show_commandbar && if studio_on { self.studio.commands || matches!(self.active_tab().read(cx).location(), Location::RecycleBin) } else { show_toolbar }).then(|| self.render_commandbar(&p, window, cx).into_any_element());
         // (Settings › "The command bar over the list only" keeps it over the list in the Windows look too, clear of the sidebar)
         let over_list = cx.global::<crate::settings::Settings>().commandbar_over_list;
         let (top_commandbar, content_commandbar) = if windows_theme && !over_list { (commandbar, None) } else { (None, commandbar) };
@@ -10207,7 +10251,7 @@ impl Render for Workspace {
         // Adaptive layout (as Files does): a narrow window gives the list its room first by
         // hiding the preview, then the sidebar. The settings themselves are not changed.
         const LIST_MIN: f32 = 380.;
-        let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
+        let side_w = if studio_on { self.studio_rail_width() } else if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
         let vtab_w = if vertical_tabs {
             vertical_tabs_width(cx.global::<crate::settings::Settings>().vertical_tabs_width, cx.global::<crate::settings::Settings>().vertical_tabs_collapsed)
         } else {
@@ -10231,7 +10275,8 @@ impl Render for Workspace {
         self.sidebar_lens = glass_on && !self.sidebar_rail;
         self.sidebar_lens_claimed.set(false);
         self.ensure_side_tree(window, cx);
-        let sidebar = show_sidebar.then(|| self.render_sidebar(&p, cx));
+        let sidebar = (show_sidebar && !studio_on).then(|| self.render_sidebar(&p, cx));
+        let studio_rail = (show_sidebar && studio_on).then(|| self.studio_rail(&p, cx));
         self.sidebar_lens = false;
         let plan = crate::glass::lens_plan(
             glass_on,
@@ -10255,7 +10300,7 @@ impl Render for Workspace {
         self.assign_settings_lens(plan.settings_owner, cx);
         // The full sidebar over the content, while the pointer is on the rail or on it. It comes out of the rail on a SPRING and goes
         // back in quickly: until then it was there, or not, from one frame to the next.
-        let peek_wanted = show_sidebar && self.sidebar_rail && (self.rail_peek[0] || self.rail_peek[1]);
+        let peek_wanted = !studio_on && show_sidebar && self.sidebar_rail && (self.rail_peek[0] || self.rail_peek[1]);
         if peek_wanted != self.rail_peek_open {
             self.rail_peek_open = peek_wanted;
             self.rail_peek_serial += 1;
@@ -10331,6 +10376,7 @@ impl Render for Workspace {
             .then(|| crate::transfer_view::cards(&self.ops, &p, if show_statusbar { 44.0 } else { 12.0 }, cx))
             .flatten();
         let status = self.render_statusbar(&p, strip_bar_w, cx);
+        let studio_footer = studio_on.then(|| self.studio_footer(&p, cx));
         let picker_footer = self.picker.clone().map(|pk| crate::picker::footer(self, &pk, &p, window, cx));
         let star_strip = (self.picker.is_none() && crate::installer::star_due(cx.global::<crate::settings::Settings>())).then(|| {
             let action = |id: &'static str, label: &'static str, star: bool| {
@@ -10638,13 +10684,14 @@ impl Render for Workspace {
         }
         // Quick Look follows the focused item (arrow keys keep working underneath)
         let ql_target = self.quick_look.as_ref().and_then(|_| self.active_tab().read(cx).preview_target());
-        if self.quick_look.is_some() && ql_target.is_none() {
+        if self.quick_look.is_some() && (ql_target.is_none() || !studio_on) {
             self.close_quick_look(cx);
         }
         let quick_look_layer = self.quick_look.clone().map(|ql| {
+            let shot = self.studio_lightbox_image(cx);
             ql.update(cx, |pv, cx| {
-                pv.set_occluded(overlay_open);
-                pv.set_target(ql_target, cx);
+                pv.set_occluded(overlay_open || shot.is_some());
+                pv.set_target(ql_target.filter(|_| shot.is_none()), cx);
             });
             div()
                 .id("quick-look")
@@ -10667,7 +10714,11 @@ impl Render for Workspace {
                         .border_color(p.border)
                         .shadow_lg()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(ql)
+                        .relative()
+                        .child(shot.unwrap_or_else(|| ql.into_any_element()))
+                        .child(h_flex().id("studio-look-close").absolute().right_3().top_2().size(px(30.)).cursor_pointer()
+                            .justify_center().rounded_md().hover(|s| s.bg(p.hover)).child(Icon::new(L::X).size(px(16.)))
+                            .on_click(cx.listener(|ws, _, _, cx| ws.close_quick_look(cx))))
                         .with_animation("ql-in", Animation::new(std::time::Duration::from_millis(140)).with_easing(ease_out_quint()), |el, t| {
                             el.opacity(t)
                         }),
@@ -10736,7 +10787,9 @@ impl Render for Workspace {
             }))
             .child(content);
         let main_row: AnyElement = if studio_on {
-            h_flex().flex_1().min_h_0().relative().child(list_slot).children(shelf).children(studio_side).into_any_element()
+            h_flex().flex_1().min_h_0().relative().items_stretch()
+                .child(v_flex().flex_1().min_h_0().min_w_0().children(studio_header).child(list_slot))
+                .children(shelf).children(studio_side).into_any_element()
         } else if preview_bottom {
             self.preview_bottom_row(list_slot, shelf, bottom_pane, cx)
         } else {
@@ -10745,6 +10798,24 @@ impl Render for Workspace {
 
         v_flex()
             .id("workspace")
+            // Escape is bound to ClearSelection in the list. Close the preview before
+            // that action reaches the list, so the item stays selected underneath it.
+            .when(self.quick_look.is_some() || studio_compare.is_some(), |d| d
+                .capture_action(cx.listener(|ws, _: &ClearSelection, _, cx| {
+                    if ws.quick_look.is_some() { ws.close_quick_look(cx); }
+                    ws.close_studio_compare(cx);
+                    cx.stop_propagation();
+                }))
+                .capture_key_down(cx.listener(|ws, ev: &KeyDownEvent, _, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "space" | "escape") {
+                        if !ev.is_held {
+                            if ws.quick_look.is_some() { ws.close_quick_look(cx); }
+                            ws.close_studio_compare(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                })))
+            .when(studio_on, |d| d.font_family("Inter").text_size(px(13.)))
             // Release at the workspace level so navigation, redraws and focus changes
             // between the filter and list do not lose the press state.
             .capture_key_up(cx.listener(|this, ev: &KeyUpEvent, _, _| this.parent_backspace.release(&ev.keystroke)))
@@ -10891,7 +10962,12 @@ impl Render for Workspace {
                     open_in_ide(dir, ide);
                 }
             }))
-            .on_action(cx.listener(|_, _: &ToggleToolbar, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleToolbar, _, cx| {
+                if this.studio_active(cx) {
+                    this.studio.commands = !this.studio.commands;
+                    cx.notify();
+                    return;
+                }
                 let v = !cx.global::<crate::settings::Settings>().show_toolbar;
                 crate::settings::update(cx, |s| s.show_toolbar = v);
             }))
@@ -11057,7 +11133,6 @@ impl Render for Workspace {
                             .when(!windows_theme && !compact, |d| d.mr_2().rounded(theme::RADIUS).border_1().border_color(p.border))
                             .when(left_inset > 0., |d| d.ml_2())
                             .when(!windows_theme && compact, |d| d.rounded_tl(theme::RADIUS).border_l_1().border_t_1().border_color(p.border))
-                            .children(studio_header)
                             .children(content_commandbar)
                             .children(filter_strip)
                             // (in the Open / Save dialog, a click in the list is the user's own pick: PickSession::touched)
@@ -11073,7 +11148,8 @@ impl Render for Workspace {
                             .children(tip_strip)
                             .children(star_strip)
                             .children(donate_strip)
-                            .when(show_statusbar, |d| d.child(status))
+                            .when(show_statusbar && (!studio_on || strip_due), |d| d.child(status))
+                            .children(studio_footer)
                             .children(picker_footer)
                             // Windows' own Open / Save keys in rustyfiles' dialog (issue 389): Alt+S saves, Alt+O opens (a folder dialog
                             // takes either), Alt+N goes to the name box; from the list or from the box
@@ -11167,6 +11243,9 @@ impl Render for Workspace {
                     .children(top_commandbar)
                     .child(content_area)
                     .when(!windows_theme && !compact, |d| d.child(div().h(px(8.))));
+                let right = if let Some(rail) = studio_rail {
+                    h_flex().flex_1().min_h_0().min_w_0().items_stretch().child(rail).child(right).into_any_element()
+                } else { right.into_any_element() };
                 match vertical_rail {
                     Some(rail) => h_flex()
                         .flex_1()

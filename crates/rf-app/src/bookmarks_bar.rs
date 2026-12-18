@@ -95,7 +95,8 @@ impl Workspace {
         }
         let explorer_look = s.windows_file_explorer_theme;
         let live = s.bookmarks_live_drag;
-        let m = Measures::now(window, cx);
+        let studio = self.studio_active(cx);
+        let m = if studio { Measures { bar: px(36.), button: px(28.), text: px(12.) } } else { Measures::now(window, cx) };
         let items = bookmarks::items(cx);
         // (a drag that ended anywhere but on the bar leaves nothing behind)
         if !live || !cx.has_active_drag() || self.bookmark_drop.as_ref().is_some_and(|pv| pv.from.is_some_and(|f| f >= items.len())) {
@@ -104,6 +105,11 @@ impl Workspace {
         let drop_bg = p.selection;
         let mut bar = h_flex()
             .id("bookmarks-bar")
+            .when(studio, |d| d.bg(p.content_bg).child(
+                h_flex().id("studio-bookmarks").flex_shrink_0().gap_1().px_3().h(px(24.)).cursor_pointer()
+                    .border_r_1().border_color(p.divider).child(Icon::new(L::Bookmark).size(px(14.)).text_color(p.accent))
+                    .child(t!("Yer imleri")).child(Icon::new(L::ChevronDown).size(px(12.)).text_color(p.text_tertiary))
+                    .on_click(cx.listener(|ws, _, w, cx| ws.bookmarks_bar_menu(None, w.mouse_position(), w, cx)))))
             .relative()
             .w_full()
             .h(m.bar)
@@ -211,13 +217,14 @@ impl Workspace {
         // (last, so the buttons have been placed: what fits is worked out from where they are)
         let me = cx.entity().downgrade();
         let measuring = preview.is_none();
+        let add_button = studio && self.active_tab().read(cx).location().path().is_some();
         bar = bar.child(
             canvas(
                 move |bounds, window, cx| {
                     if !measuring {
                         return;
                     }
-                    let right = bounds.right() - px(8.);
+                    let right = bounds.right() - px(if add_button { 42. } else { 8. });
                     let fits = bookmarks_that_fit(&edges.borrow(), right, OVERFLOW_W);
                     let _ = me.update(cx, |ws, cx| {
                         if ws.bookmarks_fit != fits {
@@ -237,6 +244,15 @@ impl Workspace {
         if let Some(f) = fit {
             bar = bar.child(self.bookmarks_overflow_button(f, m, p, cx));
         }
+        if studio && let Some(here) = self.active_tab().read(cx).location().path().map(Path::to_path_buf) {
+            bar = bar.child(h_flex().id("bookmark-here").absolute().right(px(8.)).top(px(4.)).cursor_pointer().justify_center().size(px(28.))
+                .child(Icon::new(L::Bookmark).size(px(14.)).text_color(p.text_tertiary))
+                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Bu klasörü çubuğa ekle")).build(w, cx))
+                .on_click(move |_, _, cx| bookmarks::update(cx, |list| {
+                    let item = Bookmark::for_path(&here);
+                    if !list.contains(&item) { list.push(item); }
+                })));
+        }
         Some(bar.into_any_element())
     }
 
@@ -245,7 +261,7 @@ impl Workspace {
         h_flex()
             .id("bookmarks-overflow")
             .absolute()
-            .right(px(4.))
+            .right(px(if self.studio_active(cx) && self.active_tab().read(cx).location().path().is_some() { 38. } else { 4. }))
             .top((m.bar - m.button) / 2.)
             .h(m.button)
             .w(OVERFLOW_W - px(4.))
@@ -273,6 +289,9 @@ impl Workspace {
 
     /// A bookmark's icon: a folder of bookmarks', the folder's (or file's) own as Windows draws it, a web address's.
     fn bookmark_icon(&mut self, b: &Bookmark, p: &Palette, cx: &mut Context<Self>) -> (AnyElement, Option<Arc<RenderImage>>) {
+        if self.studio_active(cx) {
+            return (Icon::new(L::Folder).size(px(13.)).text_color(p.text_tertiary).into_any_element(), None);
+        }
         let folder_color = theme::kind_color(crate::icons::Category::Folder, p.dark);
         match b {
             Bookmark::Folder { .. } => (Icon::new(L::Folder).size(px(16.)).text_color(folder_color).into_any_element(), None),

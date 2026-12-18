@@ -882,6 +882,24 @@ impl ImageCache {
         r
     }
 
+    /// Use the same worker queue, cache budget and cancellation as ordinary tiles. The
+    /// gallery has its own key so a small shell preview cannot be reused for a large card.
+    pub(crate) fn gallery_thumbnail(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        if e.is_dir() || e.is_cloud_placeholder() || rf_win::ftp::is_remote(dir) || !rf_win::pane_picture::handles(Path::new(&*e.name)) {
+            return self.thumbnail_fit(dir, e, size, size, cx);
+        }
+        let key = file_picture_key(false, dir, &e.name, &(e.modified_ms, e.size), ("gallery", size));
+        let result = self.lookup(key, || {
+            let mut request = Request::new(key, dir.join(&*e.name), size, Kind::Thumbnail);
+            request.gallery = true;
+            request.fit = Some(size);
+            request
+        }, true);
+        self.evict_over_budget();
+        self.release_evicted(cx);
+        result
+    }
+
     pub fn thumbnail(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         self.thumbnail_as(dir, e, size, false, None, cx)
     }

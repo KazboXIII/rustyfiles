@@ -603,6 +603,9 @@ pub struct Request {
     pub kind: Kind,
     /// The picture the user is looking at right now (the preview pane's): see `ThumbPool` lanes.
     pub urgent: bool,
+    /// Gallery thumbnails can be wider than the shell's cached image. Decode them
+    /// at display resolution on the ordinary worker pool, keeping the preview lane free.
+    pub gallery: bool,
     /// The pixels the picture's box has on the screen, when the asker knows them: a picture that comes out bigger is made to fit
     /// them (`fit_to`). `None` leaves the picture as Windows gave it, which is what every asker that gives its size in the
     /// interface's own pixels counts on (on a scaled display the bigger picture is what keeps it sharp there).
@@ -615,7 +618,7 @@ pub struct Request {
 
 impl Request {
     pub fn new(key: u64, path: PathBuf, size: u32, kind: Kind) -> Self {
-        Self { key, path, size, kind, urgent: false, fit: None, keep_icon: false, queued: std::time::Instant::now() }
+        Self { key, path, size, kind, urgent: false, gallery: false, fit: None, keep_icon: false, queued: std::time::Instant::now() }
     }
 }
 
@@ -669,8 +672,12 @@ fn urgent_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
 /// change while the shortcut file does not (its program was updated), so an icon served from the file is made again once the
 /// workers have nothing else to do (`REFRESH`), and the file then holds the new one: a changed icon is late by one start at most.
 fn make_or_read(req: &Request) -> Option<Arc<Bgra>> {
-    let make = || get_image(&req.path, req.size, req.kind).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))));
+    let make = || {
+        let image = if req.gallery { urgent_image(&req.path, req.size, req.kind) } else { get_image(&req.path, req.size, req.kind).ok() };
+        image.map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))))
+    };
     let kind = match req.kind {
+        Kind::Thumbnail if req.gallery => 5,
         Kind::Thumbnail => 1,
         Kind::ThumbnailOnly => 2,
         // (4, not 3: pull request 1828 takes 3 for a folder's own picture)

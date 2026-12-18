@@ -1,6 +1,20 @@
 //! English translations: (Turkish source string, English). Generated table; keep keys unique.
 
 pub const EN: &[(&str, &str)] = &[
+    ("görsel dosyası", "image"),
+    ("Favoriler", "Favorites"),
+    ("Yerler", "Places"),
+    ("Öğe", "item"),
+    ("Stüdyo araçları", "Studio tools"),
+    ("Tüm dosyalarda ara", "Search all files"),
+    ("Uzaklaştır", "Zoom out"),
+    ("Yakınlaştır", "Zoom in"),
+    ("Renk paleti", "Color palette"),
+    ("Saat", "Time"),
+    ("Dosya komutları", "File commands"),
+    ("Karşılaştırmak için ikinci bir görsel seçin", "Select a second image to compare"),
+    ("Referansı temizle", "Clear reference"),
+    ("Son dosya yok", "No recent files"),
     ("Telefona gönder", "Send to Phone"),
     ("Telefona gönderiliyor…", "Sending to phone…"),
     ("Dosyaları gönder", "Send files"),

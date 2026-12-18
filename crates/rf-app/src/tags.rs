@@ -250,3 +250,29 @@ mod prune_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+// A normal tag keeps favorites in sync with moves, deletes and the existing tag browser.
+pub(crate) fn favorites(cx: &App) -> Option<u32> {
+    cx.global::<Tags>().0.defs.iter().find(|d| d.name.eq_ignore_ascii_case("Favorites")).map(|d| d.id)
+}
+
+pub(crate) fn favorite_id(cx: &mut App) -> u32 {
+    if let Some(id) = favorites(cx) { return id; }
+    let mut id = 0;
+    update(cx, |store| id = store.add("Favorites", 0xffcc48));
+    id
+}
+
+pub(crate) fn star(path: PathBuf, cx: &App) -> Stateful<Div> {
+    let active = favorites(cx).is_some_and(|id| cx.global::<Tags>().0.has(&path, id));
+    div().id("star").size(px(24.)).rounded(px(7.)).flex().items_center().justify_center().cursor_pointer()
+        .text_size(px(17.)).text_color(rgb(if active { 0xffcc48 } else { 0x9296a2 }))
+        .child(if active { "★" } else { "☆" })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            let id = favorite_id(cx);
+            update(cx, |store| store.toggle(std::slice::from_ref(&path), id));
+        })
+}

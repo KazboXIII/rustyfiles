@@ -420,6 +420,10 @@ pub fn quick_setup_shown(cx: &App) -> bool {
 
 /// Quick setup, at the top of Home: what makes the most of rustyfiles, each a click away; closed with its ✕.
 pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
+    setup_with_close(p, width, cx, |_, _, cx| settings::update(cx, |s| s.quick_setup_closed = true))
+}
+
+pub(crate) fn setup_with_close(p: &Palette, width: f32, cx: &App, close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
     let s = cx.global::<Settings>();
     let n = now();
     // running in the background is on by default: its row is shown only while it is off, or it would be turned off by people who
@@ -480,7 +484,7 @@ pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
                         .hover(|st| st.bg(p.hover))
                         .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Kapat; Ayarlar › Genel'den yeniden açılır")).build(w, cx))
                         .child(Icon::new(L::X).size(px(14.)).text_color(p.text_secondary))
-                        .on_click(|_, _, cx| settings::update(cx, |s| s.quick_setup_closed = true)),
+                        .on_click(close),
                 ),
         )
         .child(div().text_xs().text_color(p.text_secondary).child(t!(

@@ -167,6 +167,10 @@ pub(super) fn layout(sections: &[Section], count: usize, is_pic: impl Fn(usize) 
             push(LineKind::Others { items }, (OTHER_PITCH / UNIT) as usize, &mut lines);
         }
     }
+    indexed(lines, total, order, count)
+}
+
+fn indexed(lines: Vec<Line>, total: usize, order: Vec<usize>, count: usize) -> Layout {
     let mut pos_of = vec![usize::MAX; count];
     for (pos, &vi) in order.iter().enumerate() {
         if let Some(p) = pos_of.get_mut(vi) {
@@ -369,4 +373,51 @@ mod tests {
         assert!(hit.contains(&0) && hit.contains(&2) && hit.contains(&3));
         assert!(!hit.contains(&1));
     }
+}
+
+// The Studio grid shares Photos' virtual rows, arrow navigation and band selection.
+// Positions include the inset inside the scrolling list so hit tests use the same coordinates.
+pub(super) fn gallery(count: usize, is_dir: impl Fn(usize) -> bool, width: f32, zoom: u8) -> Layout {
+    let mut lines = Vec::new();
+    let mut order = Vec::with_capacity(count);
+    let mut total = 0;
+    let mut push = |kind, units| {
+        lines.push(Line { kind, first: total, units });
+        total += units;
+    };
+    let (dirs, files): (Vec<_>, Vec<_>) = (0..count).partition(|&i| is_dir(i));
+    for (folders, group) in [(true, dirs), (false, files)] {
+        if group.is_empty() { continue }
+        let label = if folders { crate::t!("Klasörler") } else { crate::t!("Dosyalar") };
+        push(LineKind::Header(label.into(), group.len()), if order.is_empty() { 8 } else { 13 });
+        let left = (width * 0.024).clamp(10., 30.) - if folders { 0. } else { 6. };
+        let gap = if folders { 12. } else { 9. };
+        let room = (width - 2. * left - 10.).max(1.);
+        let max_cols = if folders { 3 } else { [10, 8, 6, 4, 3, 2, 2, 1][zoom.min(7) as usize] };
+        let min = if folders { 175. } else { [110., 130., 155., 175., 196., 255., 400., 450.][zoom.min(7) as usize] };
+        let cols = (((room + gap) / (min + gap)).floor() as usize).clamp(1, max_cols);
+        let w = ((room + gap) / cols as f32 - gap).max(1.);
+        let h = if folders { 70. } else {
+            let ratio = if zoom == 6 { 1.35 } else { 1.62 };
+            ((w - 14.) / ratio).round().clamp(64., 900.) + 65.
+        };
+        for chunk in group.chunks(cols) {
+            let items = chunk.iter().enumerate().map(|(k, &vi)| (vi, left + k as f32 * (w + gap), w)).collect();
+            order.extend_from_slice(chunk);
+            push(LineKind::Pics { items, height: h }, ((h + if folders { 10. } else { 17. }) / UNIT).round() as usize);
+        }
+    }
+    indexed(lines, total, order, count)
+}
+
+#[test]
+fn gallery_navigation_and_selection_follow_the_painted_cards() {
+    let l = gallery(12, |vi| vi < 3, 1940., 4);
+    assert_eq!(l.order, (0..12).collect::<Vec<_>>());
+    assert_eq!(l.vertical(1, true), 4);
+    assert_eq!(l.vertical(7, false), 4);
+    assert_eq!(l.hit(154.0..185., 30.0..60.), vec![3]);
+    assert_eq!(l.lines.len(), 6);
+    assert_eq!(gallery(5, |_| false, 370., 4).lines.len(), 6);
+    assert_eq!(gallery(0, |_| false, 0., 4).total, 0);
 }
