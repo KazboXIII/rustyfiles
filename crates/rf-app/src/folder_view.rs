@@ -829,6 +829,7 @@ pub enum FolderEvent {
     /// Space toggles the user's chosen previewer for the focused item.
     QuickLook,
     StudioDraft,
+    StudioPhone,
     /// Esc closes the DirectLook window even when Space belongs to QuickLook (issue 1929).
     CloseDirectLook,
     /// Escape with nothing of the list's own to undo (no rename, no DirectLook): an Open / Save dialog closes on it (issue 389).

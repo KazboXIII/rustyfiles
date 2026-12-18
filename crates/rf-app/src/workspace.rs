@@ -2615,6 +2615,7 @@ impl Workspace {
                 });
             }
             FolderEvent::QuickLook => this.toggle_quick_look(cx),
+            FolderEvent::StudioPhone => this.show_phone(cx),
             FolderEvent::StudioDraft => {
                 this.studio.panel=0;
                 this.studio_panel(3,cx);
@@ -10180,7 +10181,7 @@ impl Render for Workspace {
         let toolbar = self.render_toolbar(&p, window, cx);
         let studio_on = self.picker.is_none() && self.compact.is_none() && cx.global::<crate::settings::Settings>().studio_view;
         let studio_header = studio_on.then(||self.studio_header(&p,cx));
-        let studio_inspector = studio_on && self.preview_open && self.viewport_w>=755.;
+        let studio_inspector = studio_on && self.preview_open && (self.viewport_w>=755. || self.studio.panel==5);
         let studio_side = studio_inspector.then(||self.studio_sidebar(&p,cx));
         let studio_compare=if studio_inspector {self.studio_compare(window,&p,cx)} else {None};
         if !studio_on && self.studio.watching.is_some(){self.watch_renders(None,cx);}

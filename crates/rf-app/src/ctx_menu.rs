@@ -817,6 +817,7 @@ impl FolderView {
             v.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, true, self.is_compared(), cx)));
         }
         if !in_archive && crate::settings::studio_enabled() && !items.is_empty() {
+            v.push(Item::action(t!("Telefona gönder"),icon(L::Send),act(me,|_,_,cx|cx.emit(FolderEvent::StudioPhone))));
             v.push(Item::action(t!("K3 taslağı"),icon(L::SquareTerminal),act(me,|_,_,cx|cx.emit(FolderEvent::StudioDraft))));
         }
         if full && mp.shelf && !in_archive {
