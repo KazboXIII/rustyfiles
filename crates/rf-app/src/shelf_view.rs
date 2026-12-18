@@ -41,6 +41,8 @@ impl ShelfView {
         n
     }
 
+    pub(crate) fn count(&self) -> usize { self.shelf.len() }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.shelf.clear();
         cx.notify();
