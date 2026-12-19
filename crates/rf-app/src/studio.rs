@@ -390,24 +390,43 @@ impl Workspace{
         if panel == 6 {
             let stacked = self.active_tab().read(cx).studio_group;
             let watching = self.studio.watching.is_some();
-            box_ = box_.child(chip("studio-projects", t!("Projeler"), false, p)
-                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(1, cx))))
-                .child(chip("studio-stacks", t!("Sürümler"), stacked, p)
+            let sending = self.studio.phone.busy();
+            let split = self.tabs[self.active].right.is_some();
+            let tool = |button: Stateful<Div>, help: &'static str| {
+                v_flex().w_full().min_w_0().flex_shrink_0().gap(px(5.))
+                    .child(button.w_full().role(Role::Button).aria_description(help))
+                    .child(hint(help, p).w_full().px(px(3.)).whitespace_normal().line_height(px(16.)))
+            };
+            box_ = box_.gap(px(14.))
+                .child(tool(chip("studio-projects", t!("Projeler"), false, p)
+                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(1, cx))),
+                    t!("Sekmelerinizi ve filtrelerinizi kaydedin. Geri yüklemek için kayıtlı projeye tıklayın.")))
+                .child(tool(chip("studio-stacks", t!("Sürümler"), stacked, p)
                     .on_click(cx.listener(move |ws, _, _, cx| {
                         ws.with_tab(cx, |v, cx| v.group_revisions(!stacked, cx));
                         ws.studio.panel = if stacked { 0 } else { 4 };
                         cx.notify();
-                    })))
-                .child(chip("studio-watch", if watching { format!("● {}  {}", t!("Renderlar"), self.studio.total) } else { t!("Renderlar").to_string() }, watching, p)
-                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(2, cx))))
-                .child(chip("studio-phone", if self.studio.phone.busy() { t!("Telefona gönderiliyor…") } else { t!("Telefona gönder") }, false, p)
-                    .on_click(cx.listener(|ws, _, _, cx| ws.show_phone(cx))))
-                .child(chip("studio-k3", t!("K3 taslağı"), false, p)
-                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(3, cx))))
-                .child(chip("studio-commands", t!("Dosya komutları"), self.studio.commands, p)
-                    .on_click(cx.listener(|ws, _, _, cx| { ws.studio.commands = !ws.studio.commands; ws.studio.panel = 0; cx.notify(); })))
-                .child(chip("studio-tab-actions", t!("Sekme eylemleri"), false, p)
-                    .on_click(cx.listener(|ws, _, w, cx| ws.tab_actions_menu(w, cx))));
+                    })),
+                    if stacked { t!("Yalnızca en yüksek sürüm görünüyor. Tümünü göstermek için tıklayın.") }
+                    else { t!("Logo_v01.psd ve Logo_v02.psd gibi dosyaları gruplayın. Görmek istediğiniz sürümü seçin.") }))
+                .child(tool(chip("studio-watch", if watching { format!("● {}  {}", t!("Renderlar"), self.studio.total) } else { t!("Renderlar").to_string() }, watching, p)
+                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(2, cx))),
+                    if watching { t!("Son renderları açın. Dosyayı bulmak için adına tıklayın veya İzlemeyi durdur’u seçin.") }
+                    else { t!("Yeni ve güncellenen renderları takip etmek için çıktı klasörünü açıp Bu klasörü izle’yi seçin.") }))
+                .child(tool(chip("studio-phone", if sending { t!("Telefona gönderiliyor…") } else { t!("Telefona gönder") }, false, p)
+                    .on_click(cx.listener(|ws, _, _, cx| ws.show_phone(cx))),
+                    if sending { t!("Aktarımın ilerlemesini görmek veya aktarımı iptal etmek için tıklayın.") }
+                    else { t!("Dosyaları seçin ve aynı ağdaki telefonda LocalSend’i açın. Telefonu seçip Dosyaları gönder’e tıklayın.") }))
+                .child(tool(chip("studio-k3", t!("K3 taslağı"), false, p)
+                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(3, cx))),
+                    t!("Dosyaları ve bir temsilciyi seçin. K3, yerel dosya yollarıyla bir inceleme taslağı açar.")))
+                .child(tool(chip("studio-commands", t!("Dosya komutları"), self.studio.commands, p)
+                    .on_click(cx.listener(|ws, _, _, cx| { ws.studio.commands = !ws.studio.commands; ws.studio.panel = 0; cx.notify(); })),
+                    t!("Dosyaları kopyalamak, yeniden adlandırmak ve silmek için araç çubuğunu gösterin veya gizleyin.")))
+                .child(tool(chip("studio-tab-actions", t!("Sekme eylemleri"), false, p)
+                    .on_click(cx.listener(|ws, _, w, cx| ws.tab_actions_menu(w, cx))),
+                    if split { t!("Bölmeleri düzenle’yi seçerek klasörleri yan yana veya üst üste gösterin.") }
+                    else { t!("Yeni bir pencere açın veya iki klasörü yan yana görmek için Bölmeyi ayır’ı seçin.") }));
         } else if panel==1{
             box_=box_.child(chip("save-studio",t!("Çalışma alanını kaydet"),true,p).on_click(cx.listener(|ws,_,w,cx|ws.save_studio(w,cx))))
                 .child(hint(t!("Sekmeler, bölmeler, filtreler ve seçimler"),p));

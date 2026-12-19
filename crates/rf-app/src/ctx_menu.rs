@@ -235,6 +235,10 @@ impl FolderView {
         // comes after all. It is taken out before the menu's window is made: taken out after, the window opened with its height and
         // then shrank (issues 4146, 4058: it was held back only where it had come back empty the last time for the same kind of
         // item, so the first menu of each kind opened with it and changed size).
+        let drive_rows = menu.items.iter().find_map(|item| match item {
+            Item::Sub { items: Sub::Pending { key: "studio-drive", fallback }, .. } => fallback.clone(),
+            _ => None,
+        });
         let menu_view = fluent_menu::show_context_holding(menu, pos, "more", window, cx);
         // The user's own programs for the first selected file's type (Settings > File types): read with their icons
         // on the Open with task below, never on the UI thread (a registry read here would stall the click).
@@ -349,11 +353,15 @@ impl FolderView {
                     }
                 };
                 let _ = _open_with;
-                let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
+                let mut more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
+                let drive = drive_rows.and_then(|rows| drive_commands(&mut more, &rows));
                 let prefs = cx.global::<crate::settings::Settings>();
                 let inline = !prefs.menu.shell_submenu && !prefs.studio_view;
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
+                        if let Some(rows) = drive {
+                            m.set_pending("studio-drive", rows, cx);
+                        }
                         m.set_pending("more", more, cx);
                         m.set_pending("new", new, cx);
                         // Settings: shell extensions listed in the menu itself, not in a submenu
@@ -593,6 +601,12 @@ impl FolderView {
             v.push(Item::action(t!("Dosya konumunu aç"), icon(L::FolderOpen), act(me, move |v, _, cx| v.show_location(&p, cx))));
         }
         v.push(Item::Separator);
+        #[cfg(windows)]
+        if studio && !in_archive && !items.is_empty() && items.iter().all(|p| p.is_absolute() && !rf_win::ftp::is_remote(p)) {
+            let drive = google_drive_menu(me, self.google_drive_folders(cx), items);
+            v.push(drive.clone());
+            share.insert(0, drive);
+        }
         if mp.copy_path {
             // the same in quotation marks, as File Explorer's "Copy as path" gives it, beside the row (discussion 1033: pasting into a
             // terminal a path with a space in it; Ctrl+Alt+C did it already, but nothing in the menu said so)
@@ -1137,6 +1151,80 @@ impl FolderView {
     }
 }
 
+/// Both entry points share a single set of callbacks for the original selection.
+#[cfg(windows)]
+fn google_drive_menu(me: &Me, folders: Vec<(PathBuf, String)>, files: &[PathBuf]) -> Item {
+    let mut rows = Vec::new();
+    let files = Rc::new(files.to_vec());
+    for (root, account) in folders {
+        let dest = root.clone();
+        let selection = files.clone();
+        rows.push(Item::action(format!("{} {account}…", t!("Şuraya kopyala")), icon(L::Copy), move |w, cx| {
+            choose_drive_folder(dest.clone(), selection.as_ref().clone(), w, cx);
+        }));
+        rows.push(Item::action(format!("{} · {account}", t!("Yeni sekmede aç")), icon(L::FolderOpen), act(me, move |_, _, cx| {
+            cx.emit(FolderEvent::OpenInNewTab(Location::Path(root.clone())));
+        })));
+        rows.push(Item::Separator);
+    }
+    rows.push(Item::action(t!("Tarayıcıda aç"), icon(L::SquareArrowOutUpRight), |_, _| {
+        std::thread::spawn(|| { let _ = rf_win::shell::open(std::path::Path::new("https://drive.google.com/drive/my-drive")); });
+    }));
+    Item::Sub {
+        label: "Google Drive".into(), icon: icon(L::Cloud), hint: None, mnemonic: None, click: None,
+        items: Sub::Pending { key: "studio-drive", fallback: Some(Rc::new(rows)) },
+    }
+}
+
+#[cfg(windows)]
+fn choose_drive_folder(root: PathBuf, files: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
+    let owner = window.window_handle();
+    let (tx, rx) = oneshot::channel();
+    rf_win::sta::run(move |hwnd| {
+        let folder = if root.is_dir() {
+            let chosen = rf_win::dialogs::pick_in(hwnd, t!("Google Drive klasörünü seçin"), rf_win::dialogs::Pick::Folder, Some(&root));
+            match chosen {
+                Some(path) if path.starts_with(&root) => Ok(path),
+                Some(_) => Err(root),
+                None => return,
+            }
+        } else {
+            Err(root)
+        };
+        let _ = tx.send(folder);
+    });
+    cx.spawn(async move |cx| {
+        let Ok(folder) = rx.await else { return };
+        let _ = cx.update_window(owner, |_, w, cx| match folder {
+            Ok(path) => crate::status_center::transfer(cx, Transfer::Copy, files, path),
+            Err(root) => crate::prompt::notice(t!("Google Drive klasörü kullanılamıyor"), root.display().to_string(), w, cx),
+        });
+    }).detach();
+}
+
+/// Reuse Drive's actual shell callbacks, after the user's hidden-command filter.
+/// Generic "Share" and "Copy link" rows may belong to other providers.
+fn drive_commands(more: &mut Pending, fallback: &[Item]) -> Option<Pending> {
+    let Pending::Ready(items) = more else { return None };
+    let mut rows = Vec::new();
+    let mut rest = Vec::new();
+    for item in items.iter() {
+        let title = item_title(item).map(|s| plain_title(&s)).unwrap_or_default();
+        if title == "google drive" && let Item::Sub { items: Sub::Items(children), click: None, .. } = item {
+            rows.extend(children.iter().cloned());
+        } else if title == "google drive" || title.ends_with(" google drive") || title.starts_with("google drive ") {
+            rows.push(item.clone());
+        } else {
+            rest.push(item.clone());
+        }
+    }
+    if rows.is_empty() { return None; }
+    *items = Rc::new(tidy_separators(rest));
+    rows.push(Item::Separator);
+    rows.extend_from_slice(fallback);
+    Some(Pending::Ready(Rc::new(tidy_separators(rows))))
+}
+
 fn push_group(root: &mut Vec<Item>, title: &'static str, glyph: L, rows: Vec<Item>) {
     let mut rows = tidy_separators(rows);
     if !rows.is_empty() {
@@ -1202,6 +1290,26 @@ fn copy_dimensions(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod studio_menu_tests {
     use super::{photoshop_size, dimension_file, dimensions_text, push_group, Item, MenuIcon, Sub, L, PathBuf};
+
+    #[test]
+    fn only_drive_commands_join_the_shared_account_menu() {
+        use super::{Pending, Rc, drive_commands, item_title};
+        let row = |s: &'static str| Item::action(s, MenuIcon::None, |_, _| {});
+        let titles = |p: &Pending| {
+            let Pending::Ready(items) = p else { panic!() };
+            items.iter().filter_map(item_title).collect::<Vec<_>>()
+        };
+        let mut more = Pending::Ready(Rc::new(vec![
+            row("Copy link"), Item::Separator,
+            Item::sub("&Google Drive", MenuIcon::None, vec![row("Manage access"), row("Copy Drive link")]),
+            row("Open with Google Drive"), Item::Separator, row("Share"),
+        ]));
+        let drive = drive_commands(&mut more, &[row("Copy to account…")]).unwrap();
+        assert_eq!(titles(&drive), ["Manage access", "Copy Drive link", "Open with Google Drive", "Copy to account…"]);
+        assert_eq!(titles(&more), ["Copy link", "Share"]);
+        assert!(drive_commands(&mut more, &[]).is_none());
+        assert!(drive_commands(&mut Pending::Failed, &[]).is_none());
+    }
 
     #[test]
     fn photoshop_headers_give_the_canvas_width_before_height() {

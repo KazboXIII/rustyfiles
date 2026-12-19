@@ -8446,6 +8446,26 @@ impl FolderView {
         self.places.read(cx).pinned.iter().map(|p| p.path.clone()).collect()
     }
 
+    /// Use the sidebar's cached discovery. A right-click must not probe a cloud mount.
+    #[cfg(windows)]
+    pub(crate) fn google_drive_folders(&self, cx: &App) -> Vec<(PathBuf, String)> {
+        let places = self.places.read(cx);
+        // A local directory named "My Drive" alone is not evidence that it syncs.
+        // The volume label can cut off partway through the account's provider suffix.
+        places.cloud.iter().filter_map(|pin| {
+            let drive = places.drives.iter().find(|d| pin.path.parent() == Some(d.root.as_path()))?;
+            let label = drive.label.to_ascii_lowercase();
+            let account = drive.label.split_once('@').map(|(user, _)| user);
+            if !pin.title.to_ascii_lowercase().starts_with("google drive")
+                || !(label.contains("google drive") || account.is_some() && drive.fs.eq_ignore_ascii_case("FAT32"))
+            {
+                return None;
+            }
+            let name = account.map_or_else(|| format!("{}:", drive.letter), |user| format!("{user} ({}:)", drive.letter));
+            Some((pin.path.clone(), name))
+        }).collect()
+    }
+
     /// The drives "Send to" lists after the SendTo folder's entries, as Explorer's does: the removable and the network ones (root,
     /// name, icon).
     pub(crate) fn send_to_drives(&self, cx: &App) -> Vec<(PathBuf, String, gpui_kit::assets::IconName)> {

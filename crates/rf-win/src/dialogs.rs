@@ -25,6 +25,11 @@ pub enum Pick<'a> {
 
 /// Shows the dialog; `None` when cancelled.
 pub fn pick(owner: HWND, title: &str, kind: Pick<'_>) -> Option<PathBuf> {
+    pick_in(owner, title, kind, None)
+}
+
+/// Anchor a folder picker to a particular destination, e.g. one mounted cloud account.
+pub fn pick_in(owner: HWND, title: &str, kind: Pick<'_>, root: Option<&Path>) -> Option<PathBuf> {
     unsafe {
         let dialog: IFileDialog = match kind {
             Pick::Save { .. } => CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?.cast().ok()?,
@@ -58,6 +63,14 @@ pub fn pick(owner: HWND, title: &str, kind: Pick<'_>) -> Option<PathBuf> {
             Pick::File { .. } => {}
         }
         let _ = dialog.SetOptions(opts);
+        if let Some(root) = root {
+            use windows::Win32::UI::Shell::{IFileDialog2, IShellItem, SHCreateItemFromParsingName};
+            let folder: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide(root.as_os_str()).as_ptr()), None).ok()?;
+            if let Ok(extended) = dialog.cast::<IFileDialog2>() {
+                let _ = extended.SetNavigationRoot(&folder);
+            }
+            dialog.SetFolder(&folder).ok()?;
+        }
         let t = wide(title);
         let _ = dialog.SetTitle(PCWSTR(t.as_ptr()));
         dialog.Show(Some(owner)).ok()?;
