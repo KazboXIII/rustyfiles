@@ -313,6 +313,8 @@ pub struct MenuView {
     /// The menu was opened from a window that shows glass (or from a popup that does): the liquid look, whose rows have other
     /// measures, so the layout reads it too.
     liquid: bool,
+    /// Keep the owning browser's Studio appearance in every submenu window.
+    studio: bool,
     /// File-list context menus use Explorer-style icons when that theme is enabled.
     explorer_context: bool,
     /// Windows' own glyphs for the menu's pictures: in the Explorer look, or asked for on their own (issue 407).
@@ -427,7 +429,10 @@ fn show_ex(
     if host(cx).is_some() {
         close(window, cx);
     }
-    let material = cx.global::<crate::settings::Settings>().menu_material;
+    let studio = crate::settings::studio_enabled()
+        && crate::workspace::open_workspaces(cx).iter().any(|(w, _)| w.window_id() == window.window_handle().window_id());
+    let explorer_context = !studio && explorer_context;
+    let material = if studio { crate::settings::MenuMaterial::Solid } else { cx.global::<crate::settings::Settings>().menu_material };
     let auto_liquid = auto_liquid.unwrap_or_else(|| crate::glass::liquid(crate::look::window::hwnd_of(window)));
     let (liquid, background) = material.resolve(auto_liquid, explorer_context, crate::settings::materials_available(), crate::settings::glass_available());
     let restore = window.focused(cx);
@@ -447,8 +452,9 @@ fn show_ex(
         focus: cx.focus_handle(),
         popup: None,
         liquid,
+        studio,
         explorer_context,
-        windows_icons: explorer_context || cx.global::<crate::settings::Settings>().menu_windows_icons,
+        windows_icons: !studio && (explorer_context || cx.global::<crate::settings::Settings>().menu_windows_icons),
         background,
         original_icons,
         min_w,
@@ -952,7 +958,11 @@ impl LevelView {
 
 impl Render for LevelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::for_window(window);
+        let mut p = Palette::for_window(window);
+        let studio = self.menu.read(cx).studio;
+        if studio {
+            crate::workspace::studio_colors(&mut p);
+        }
         let level = self.level;
         let vh = f32::from(window.viewport_size().height);
         let panel = self.menu.update(cx, |m, cx| {
@@ -973,7 +983,7 @@ impl Render for LevelView {
         surface
             .track_focus(&self.focus)
             // (a window of its own, opened without the main window's root: the font chosen in Settings is set here, issue 913)
-            .font_family(gpui_kit::component::theme::Theme::global(cx).font_family.clone())
+            .font_family(if studio { "Inter".into() } else { gpui_kit::component::theme::Theme::global(cx).font_family.clone() })
             .text_color(p.text)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.menu.update(cx, |m, cx| m.on_key(ev, window, cx));
@@ -1473,7 +1483,7 @@ impl MenuView {
 
     fn render_quick(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let m = liquid::metrics(self.liquid);
-        let explorer_toolbar = self.explorer_context && self.quick.len() >= 4;
+        let explorer_toolbar = (self.explorer_context || self.studio) && self.quick.len() >= 4;
         let mut row = h_flex().h(px(quick_row_h())).px_1().items_center();
         if explorer_toolbar {
             row = row.w_full();
@@ -1510,7 +1520,7 @@ impl MenuView {
                         Icon::new(q.icon).size(icon_size()).into_any_element()
                     }),
             );
-            if explorer_toolbar && i + 1 < self.quick.len() {
+            if explorer_toolbar && !self.studio && i + 1 < self.quick.len() {
                 row = row.child(div().w(px(1.)).h(px(sized(30.))).bg(p.divider));
             }
         }
@@ -1589,6 +1599,7 @@ impl MenuView {
                         p,
                         self.windows_icons,
                         self.original_icons,
+                        self.studio,
                         cx,
                     )
                 } else {
@@ -1603,6 +1614,7 @@ impl MenuView {
                         p,
                         self.windows_icons,
                         self.original_icons,
+                        self.studio,
                         cx,
                     )
                 };
@@ -1636,6 +1648,7 @@ impl MenuView {
                         .hover(|d| d.bg(p.hover))
                         .active(|d| d.bg(p.pressed))
                         .map(|d| if crate::settings::compact_menus() { d.text_size(compact_text()) } else { d.text_sm() })
+                        .when(self.studio && !crate::settings::compact_menus(), |d| d.text_size(px(sized(13.))))
                         .text_color(p.text)
                         .child(div().w(icon_size()).flex_shrink_0().flex().items_center().justify_center().child(lucide_menu_icon(h.icon, self.windows_icons, self.original_icons, None)))
                         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(h.label.clone()))
@@ -1661,7 +1674,7 @@ impl MenuView {
                     // (compact menus keep no side column: their side buttons stand at the row's end)
                     // (the paddings and gaps are given in rem, which follows Settings › Appearance › "Text size": the ordinary rows' come
                     // to half a rem more than these, 8 px at the usual 16)
-                    .when((side_col && !crate::settings::compact_menus()) || column, |d| {
+                    .when((side_col && !self.studio && !crate::settings::compact_menus()) || column, |d| {
                         d.child(div().w(px(if crate::settings::compact_menus() { liquid::TICK_COL - 6. } else { liquid::TICK_COL - 6. + crate::settings::text_rem() / 2. })).flex_shrink_0())
                     })
                     .child(l)
@@ -1691,6 +1704,7 @@ impl MenuView {
                     p,
                     self.windows_icons,
                     self.original_icons,
+                    self.studio,
                     cx,
                 ))
                 .into_any_element(),
@@ -1819,6 +1833,7 @@ fn row_content(
     p: &Palette,
     explorer_context: bool,
     original_icons: bool,
+    studio: bool,
     cx: &mut App,
 ) -> AnyElement {
     let icon_el: AnyElement = match icon {
@@ -1844,11 +1859,12 @@ fn row_content(
     // Compact menus: Windows' 12 px text, the label 36 px from the edge. A row's side button stands at its end, before the shortcut,
     // instead of in the leading column, which is then there only for the ticks of a level that has them.
     let compact = crate::settings::compact_menus();
-    let (lead_side, end_side) = if compact { (None, side.flatten()) } else { (side, None) };
+    let (lead_side, end_side) = if compact || studio { (None, side.flatten()) } else { (side, None) };
     let lead = lead_side.is_some() || tick != liquid::TickSlot::None;
     h_flex()
         .h_full()
         .map(|d| if compact { d.px_2().gap_2().text_size(compact_text()) } else { d.px_3().gap_3().text_sm() })
+        .when(studio && !compact, |d| d.px_2().gap_2().text_size(px(sized(13.))))
         .items_center()
         .text_color(if enabled { p.text } else { p.text_tertiary })
         // one leading column for both the side buttons and the ticks, at the leading edge (a column for each took
@@ -2028,7 +2044,10 @@ impl MenuView {
 impl Render for MenuView {
     /// The in-window fallback (popup mode renders through `LevelView`s instead).
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::for_window(window);
+        let mut p = Palette::for_window(window);
+        if self.studio {
+            crate::workspace::studio_colors(&mut p);
+        }
         let vp = window.viewport_size();
         let area = Bounds::new(point(px(0.), px(0.)), vp);
         let levels = self.levels();
@@ -2049,6 +2068,7 @@ impl Render for MenuView {
                     .border_1()
                     .border_color(p.border)
                     .shadow_lg()
+                    .when(self.studio, |d| d.font_family("Inter"))
                     .text_color(p.text)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())

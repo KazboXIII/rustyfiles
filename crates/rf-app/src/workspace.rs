@@ -4654,6 +4654,7 @@ impl Workspace {
     }
 
     fn navigate(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        self.studio.floating_rail = false;
         if matches!(loc, Location::Settings) && let Some(ix) = self.settings_tab_elsewhere(cx) {
             self.activate(ix, window, cx);
             return;
@@ -5723,7 +5724,11 @@ impl Workspace {
         let control_margin = f32::from(rems(0.25).to_pixels(window.rem_size()));
         let label_padding = rems(0.5).to_pixels(window.rem_size());
         let label_gap = rems(0.375).to_pixels(window.rem_size());
-        let session_label_max_w = titlebar_session_label_max_width(self.viewport_w, vtab_w, vertical_tabs, control_margin);
+        let studio = self.studio_active(cx);
+        let corner_label = if studio { t!("Kenar çubuğunu göster") } else { t!("Sekme eylemleri") };
+        // Leave room for the Studio rail and its two trailing actions.
+        let tabs_width = self.viewport_w - self.studio_left(cx) - if studio { 76. } else { 0. };
+        let session_label_max_w = titlebar_session_label_max_width(tabs_width, vtab_w, vertical_tabs, control_margin);
         let session_label_width = session_label_name.as_ref().map(|name| {
             let font_size = rems(0.75).to_pixels(window.rem_size());
             let run = window.text_style().to_run(name.len());
@@ -5759,7 +5764,7 @@ impl Workspace {
         let (tabs, new_tab): (Option<AnyElement>, Option<AnyElement>) = if vertical_tabs {
             (None, None)
         } else {
-            let tab_strip_w = titlebar_tabs_width(self.viewport_w, session_label_width, control_margin);
+            let tab_strip_w = titlebar_tabs_width(tabs_width, session_label_width, control_margin);
             let (tabs, plus) = self.render_top_tab_strip(p, tab_strip_w, control_margin, window, cx);
             (Some(tabs), Some(plus))
         };
@@ -5782,7 +5787,8 @@ impl Workspace {
                             div()
                                 .id("tab-actions")
                                 .role(Role::Button)
-                                .aria_label(t!("Sekme eylemleri"))
+                                .aria_label(corner_label)
+                                .cursor_pointer()
                                 .ml(px(-2.))
                                 .mb(px(2.))
                                 .size(px(28.))
@@ -5792,10 +5798,23 @@ impl Workspace {
                                 .rounded(theme::RADIUS_SM)
                                 .text_color(p.text_secondary)
                                 .hover(|s| s.bg(p.hover))
-                                .when(!popups_open, |d| d.tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Sekme eylemleri")).build(w, cx)))
-                                .child(Icon::new(if self.compact.is_some() { L::PictureInPicture2 } else { L::PanelLeft }).size(px(16.)))
+                                .when(!popups_open, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(corner_label).build(w, cx)))
+                                .child(Icon::new(if studio { L::PanelLeftOpen } else if self.compact.is_some() { L::PictureInPicture2 } else { L::PanelLeft }).size(px(16.)))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, window, cx| this.tab_actions_menu(window, cx))),
+                                .when(studio, |d| d.on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.tab_actions_menu(window, cx);
+                                })))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if !studio {
+                                        this.tab_actions_menu(window, cx);
+                                    } else if main_sidebar_visible(true, false, this.viewport_w, this.studio_rail_width(), vtab_w) {
+                                        crate::settings::update(cx, |s| s.sidebar_open = true);
+                                    } else {
+                                        this.studio.floating_rail = true;
+                                        cx.notify();
+                                    }
+                                })),
                         ),
                     ))
                     .children(session_label)
@@ -11226,7 +11245,7 @@ impl Render for Workspace {
             plus_claimed: self.plus_lens_claimed,
         };
         let toolbar = self.render_toolbar((self.viewport_w - self.studio_left(cx) - vtab_w).max(0.), &p, window, cx);
-        let studio_header = studio_on.then(||self.studio_header(&p,cx));
+        let studio_header = studio_on.then(|| self.studio_header(self.viewport_w - self.studio_left(cx) - vtab_w, &p, cx));
         let studio_inspector = studio_on && self.studio_inspector_visible(cx);
         let studio_side = studio_inspector.then(||self.studio_sidebar(&p,cx));
         let studio_compare=if studio_inspector {self.studio_compare(window,&p,cx)} else {None};
@@ -11275,6 +11294,20 @@ impl Render for Workspace {
         self.sidebar_kb_ring = (cx.global::<crate::settings::Settings>().tab_focus_cycle && self.sidebar_focus.is_focused(window)).then_some(self.sidebar_kb);
         let sidebar = (show_sidebar && !studio_on).then(|| self.render_sidebar(&p, cx));
         let studio_rail = (show_sidebar && studio_on).then(|| self.studio_rail(&p, cx));
+        // At snap widths a docked rail would crowd out the file list. Let
+        // the same button open it temporarily without changing preferences.
+        if !studio_on || main_sidebar_visible(true, false, self.viewport_w, side_w, vtab_w) {
+            self.studio.floating_rail = false;
+        }
+        let floating_rail = self.studio.floating_rail.then(|| {
+            div().id("studio-floating-rail").absolute().top_0().left_0().h_full()
+                .w(px(side_w)).occlude().shadow_lg()
+                .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.studio.floating_rail = false;
+                    cx.notify();
+                }))
+                .child(self.studio_rail(&p, cx))
+        });
         self.sidebar_lens = false;
         let plan = crate::glass::lens_plan(
             glass_on,
@@ -11681,7 +11714,7 @@ impl Render for Workspace {
             self.preview_w,
             main_row_width,
         );
-        let shelf_w = shelf_width(self.shelf_open, main_row_width, right_preview_width);
+        let shelf_w = shelf_width(self.shelf_open, main_row_width, if studio_inspector { self.studio_width() } else { right_preview_width });
         let shelf = shelf_w.map(|width| {
             div()
                 .w(px(width))
@@ -11834,7 +11867,7 @@ impl Render for Workspace {
             .child(content);
         let main_row: AnyElement = if studio_on {
             h_flex().flex_1().min_h_0().relative().items_stretch()
-                .child(v_flex().flex_1().min_h_0().min_w_0().children(studio_header).child(list_slot))
+                .child(v_flex().flex_1().min_h_0().min_w_0().child(list_slot))
                 .children(shelf).children(studio_side).into_any_element()
         } else if preview_bottom {
             self.preview_bottom_row(list_slot, shelf, bottom_pane, cx)
@@ -12294,6 +12327,7 @@ impl Render for Workspace {
                     .child(titlebar)
                     .child(toolbar)
                     .children(bookmarks_bar)
+                    .children(studio_header)
                     .children(top_commandbar)
                     .child(content_area)
                     .when(!windows_theme && !compact, |d| d.child(div().h(px(8.))));
@@ -12318,6 +12352,7 @@ impl Render for Workspace {
                 }
             })
             // Last children = painted on top.
+            .children(floating_rail)
             .children(crate::status_center::render_flyout(
                 &self.ops,
                 &p,

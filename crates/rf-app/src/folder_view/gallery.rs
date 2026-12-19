@@ -161,7 +161,8 @@ impl FolderView {
         }
         let title = |label: &'static str| div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(label);
         if !pins.is_empty() {
-            self.home_groups.push(HomeGroup { cols: pin_cols, items: pins.iter().map(|pin| (pin.path.clone(), true)).collect() });
+            self.home_groups.push(HomeGroup { cols: pin_cols, items: pins.iter().map(|pin| (pin.path.clone(), true)).collect(),
+                names: pins.iter().map(places::pin_title).collect(), kind: 0 });
             let mut cards = div().grid().grid_cols(pin_cols as u16).gap(px(12.));
             for (i, pin) in pins.iter().enumerate() {
                 let path = pin.path.clone();
@@ -198,7 +199,10 @@ impl FolderView {
                 });
             }).detach();
         }
-        self.home_groups.push(HomeGroup { cols, items: list.iter().map(|r| (r.target.clone(), r.is_dir)).collect() });
+        if !list.is_empty() {
+            self.home_groups.push(HomeGroup { cols, items: list.iter().map(|r| (r.target.clone(), r.is_dir)).collect(),
+                names: list.iter().map(|r| r.name.clone()).collect(), kind: 5 });
+        }
         body = body.child(div().mt_3().child(title(t!("Son kullanılanlar"))));
         let mut cards = div().grid().grid_cols(cols as u16).gap(px(15.));
         for (i, r) in list.iter().enumerate() {

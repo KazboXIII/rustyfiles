@@ -227,7 +227,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             ))
         })
         .child(row(
-            t!("Uyarlanabilir düzen"),
+            if s.studio_view { t!("Varsayılan olarak uyarlanabilir") } else { t!("Uyarlanabilir düzen") },
             crate::settings_view::switch("lt-adaptive", p, adaptive, move |window, cx| {
                 crate::settings::update(cx, |s| {
                     s.default_view = if adaptive { crate::settings::DefaultView::Details } else { crate::settings::DefaultView::Adaptive }

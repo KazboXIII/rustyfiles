@@ -350,7 +350,8 @@ impl FolderView {
                 };
                 let _ = _open_with;
                 let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
-                let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
+                let prefs = cx.global::<crate::settings::Settings>();
+                let inline = !prefs.menu.shell_submenu && !prefs.studio_view;
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
                         m.set_pending("more", more, cx);
@@ -468,8 +469,10 @@ impl FolderView {
         let has_files = !self.selected_is_single_dir() || items.len() > 1;
         let target_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
         let prefs = cx.global::<crate::settings::Settings>();
-        let (mp, show_flatten, explorer_theme) = (prefs.menu.clone(), prefs.show_flatten, prefs.windows_file_explorer_theme);
+        let studio = prefs.studio_view && !self.is_picking();
+        let (mp, show_flatten, explorer_theme) = (prefs.menu.clone(), prefs.show_flatten, !studio && prefs.windows_file_explorer_theme);
         let mut v: Vec<Item> = Vec::new();
+        let (mut organize, mut share, mut tools) = (Vec::new(), Vec::new(), Vec::new());
 
         let open_icon = if explorer_theme {
             items
@@ -547,7 +550,8 @@ impl FolderView {
                 type_at = v.len();
             }
             if mp.open_in_new_window {
-                v.push(Item::action(t!("Yeni pencerede aç"), icon(L::AppWindow), act(me, move |_, _, cx| {
+                let dest = if studio { &mut tools } else { &mut v };
+                dest.push(Item::action(t!("Yeni pencerede aç"), icon(L::AppWindow), act(me, move |_, _, cx| {
                     cx.emit(FolderEvent::OpenInNewWindow(Location::Path(b.clone())))
                 })));
             }
@@ -580,7 +584,8 @@ impl FolderView {
         }
         // Explorer's "Send to" in the first menu (issue 117): its entries come with the shell's items (see `show_context_menu`)
         if send_to_fits(items, cx) {
-            v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Gönder").into(), icon: icon(L::Send), items: Sub::Pending { key: "sendto", fallback: None }, click: None });
+            let dest = if studio { &mut share } else { &mut v };
+            dest.push(Item::Sub { hint: None, mnemonic: None, label: t!("Gönder").into(), icon: icon(L::Send), items: Sub::Pending { key: "sendto", fallback: None }, click: None });
         }
         // (Home's recent item with rustyfiles' own menu too: the folder a recent file is in)
         if (self.is_search() || matches!(self.location(), Location::Home)) && items.len() == 1 {
@@ -592,7 +597,7 @@ impl FolderView {
             // the same in quotation marks, as File Explorer's "Copy as path" gives it, beside the row (discussion 1033: pasting into a
             // terminal a path with a space in it; Ctrl+Alt+C did it already, but nothing in the menu said so)
             v.push(
-                Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx)))
+                Item::action(if studio { t!("Yolu kopyala") } else { t!("Öğe yolunu kopyala") }, icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx)))
                     .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+C", cx))
                     .side(L::Quote, t!("Tırnak içinde kopyala"), false, act(me, |v, _, cx| v.copy_path_with(true, cx)))
                     // (its keys apart from its name: as a row of its own they go to the shortcut column, issue 1400)
@@ -602,19 +607,25 @@ impl FolderView {
             if has_files {
                 row = row.side(L::TextCursorInput, t!("Adı uzantısız kopyala"), false, act(me, |v, _, cx| v.copy_names(true, cx)));
             }
-            v.push(row);
+            if studio { organize.push(row); } else { v.push(row); }
+        }
+        if studio && !in_archive && !items.is_empty() && !self.selection_summary().2 && items.iter().all(|p| dimension_file(p)) {
+            let paths = items.to_vec();
+            v.push(Item::action(t!("Boyutları kopyala"), icon(L::Ruler), move |w, cx| copy_dimensions(paths.clone(), w, cx)));
         }
         // The commands seldom needed come with Shift held (Shift+right-click, Shift+F10), as Explorer's extended commands do, or always
         // with Settings › General › "Always show every command" (the full menus are long).
-        let full = shift_down() || cx.global::<crate::settings::Settings>().menu_show_all;
+        let full = studio || shift_down() || cx.global::<crate::settings::Settings>().menu_show_all;
         if full && !in_archive {
             v.push(Item::action(t!("Çoğalt"), icon(L::CopyPlus), act(me, |v, _, cx| v.duplicate_selected(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+Alt+D", cx)));
+            let dest = if studio { &mut tools } else { &mut v };
             // which programs hold these open (the reason a delete or a move says another program uses a file)
             let held = items.to_vec();
-            v.push(Item::action(t!("Kullanan programlar"), icon(L::Lock), act(me, move |v, w, cx| v.show_lockers(held.clone(), w, cx))));
+            dest.push(Item::action(t!("Kullanan programlar"), icon(L::Lock), act(me, move |v, w, cx| v.show_lockers(held.clone(), w, cx))));
             // past the Recycle Bin, as Shift+Delete (issue 458: it was only the shortcut)
-            v.push(Item::action(t!("Kalıcı olarak sil"), icon(L::TrashOff), act(me, |v, w, cx| v.delete_selected(true, w, cx))).hint(crate::keymap_editor::menu_keys("Shift+Del", cx)));
+            dest.push(Item::action(t!("Kalıcı olarak sil"), icon(L::TrashOff), act(me, |v, w, cx| v.delete_selected(true, w, cx))).hint(crate::keymap_editor::menu_keys("Shift+Del", cx)));
         }
+        let organize_from = v.len();
         if full && mp.create_shortcut && !in_archive {
             let link_items = items.to_vec();
             v.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, _| create_shortcuts(link_items.clone())));
@@ -628,7 +639,8 @@ impl FolderView {
         }
         if full && single_dir && crate::archive_view::split(&target_dir).is_none() && !rf_win::ftp::is_remote(&target_dir) {
             let d = target_dir.clone();
-            v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
+            let dest = if studio { &mut tools } else { &mut v };
+            dest.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
             })));
         }
@@ -685,6 +697,9 @@ impl FolderView {
         if single_dir && show_flatten && !in_archive {
             let d = target_dir.clone();
             v.push(Item::action(t!("Klasörü düzleştir"), icon(L::FolderTree), act(me, move |v, w, cx| v.flatten_folder(d.clone(), w, cx))));
+        }
+        if studio {
+            organize.extend(v.drain(organize_from..));
         }
         // type-specific actions (Files: rotate, set as background, install font, run as administrator)
         let type_from = v.len();
@@ -800,7 +815,11 @@ impl FolderView {
                 });
             }));
         }
-        raise(&mut v, type_from, &mut type_at);
+        if studio && items.first().is_some_and(|p| rf_win::fileactions::is_image(p)) {
+            tools.extend(v.drain(type_from..));
+        } else {
+            raise(&mut v, type_from, &mut type_at);
+        }
         v.push(Item::Separator);
 
         // archives
@@ -810,7 +829,8 @@ impl FolderView {
             let quick_items = items.to_vec();
             let sub_items = compress_menu(items);
             // (a click on the row compresses at once in the format chosen in Settings; hovering shows the other ways)
-            v.push(match quick_compress_format(quick) {
+            let dest = if studio { &mut share } else { &mut v };
+            dest.push(match quick_compress_format(quick) {
                 Some(f) => Item::sub_click(t!("Sıkıştır"), compress_icon, sub_items, move |_, cx| quick_compress(cx, quick_items.clone(), f)),
                 None => Item::sub(t!("Sıkıştır"), compress_icon, sub_items),
             });
@@ -869,18 +889,21 @@ impl FolderView {
             v.push(Item::sub(t!("Etiketler"), icon(L::Tag), tag_items(me, items, cx)));
         }
         if mp.select {
-            v.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, true, self.is_compared(), cx)));
+            let dest = if studio { &mut organize } else { &mut v };
+            dest.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, true, self.is_compared(), cx)));
         }
-        if !in_archive && crate::settings::studio_enabled() && !items.is_empty() {
-            v.push(Item::action(t!("Telefona gönder"),icon(L::Send),act(me,|_,_,cx|cx.emit(FolderEvent::StudioPhone))));
-            v.push(Item::action(t!("K3 taslağı"),icon(L::SquareTerminal),act(me,|_,_,cx|cx.emit(FolderEvent::StudioDraft))));
+        if !in_archive && studio && !items.is_empty() {
+            share.push(Item::action(t!("Telefona gönder"),icon(L::Send),act(me,|_,_,cx|cx.emit(FolderEvent::StudioPhone))));
+            share.push(Item::action(t!("K3 taslağı"),icon(L::SquareTerminal),act(me,|_,_,cx|cx.emit(FolderEvent::StudioDraft))));
         }
+        let organize_from = v.len();
         if full && mp.shelf && !in_archive {
             let shelf_items = items.to_vec();
             v.push(Item::action(t!("Rafa ekle"), icon(L::Inbox), act(me, move |_, _, cx| cx.emit(FolderEvent::AddToShelf(shelf_items.clone())))).hint(crate::keymap_editor::menu_keys("Ctrl+Shift+S", cx)));
         }
         if !in_archive && crate::ferry::running(cx) {
-            v.push(Item::sub(t!("Ferry ile gönder"), icon(L::Send), crate::ferry::menu_items(items, cx)));
+            let dest = if studio { &mut share } else { &mut v };
+            dest.push(Item::sub(t!("Ferry ile gönder"), icon(L::Send), crate::ferry::menu_items(items, cx)));
         }
         if !self.is_search() && !in_archive && crate::bulk_rename::can_bulk_rename(items) {
             let b = items.to_vec();
@@ -900,6 +923,10 @@ impl FolderView {
                     .side(L::MoveRight, t!("Diğer panele taşı"), false, act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Move, m.clone())))),
             );
         }
+        if studio {
+            organize.extend(v.drain(organize_from..));
+        }
+        let tools_from = v.len();
         if single_dir && mp.terminal && can_open_terminal(&target_dir) {
             v.push(Item::Separator);
             let d = target_dir.clone();
@@ -932,6 +959,12 @@ impl FolderView {
                 });
             }));
         }
+        if studio {
+            tools.extend(v.drain(tools_from..));
+            push_group(&mut v, t!("Düzenleme"), L::FolderInput, organize);
+            push_group(&mut v, t!("Paylaş ve dışa aktar"), L::Send, share);
+            push_group(&mut v, if single_dir { t!("Klasör araçları") } else { t!("Dosya araçları") }, L::Wrench, tools);
+        }
         v.push(Item::Separator);
         v.push(Item::Sub { hint: (!full).then(|| "Shift".into()),
             mnemonic: None,
@@ -940,16 +973,22 @@ impl FolderView {
             items: Sub::Pending { key: "more", fallback: None },
             click: None,
         });
-        if explorer_theme && mp.properties {
-            v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)));
+        if (studio || explorer_theme) && mp.properties {
+            v.push(Item::action(t!("Özellikler"), icon(if studio { L::Info } else { L::Wrench }), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)));
         }
         let mut quick = self.quick_clipboard(me, true);
+        if studio {
+            quick.retain(|q| q.icon != L::Wrench);
+        }
         if explorer_theme {
             quick.retain(|q| !matches!(q.icon, L::ClipboardPaste | L::Wrench));
         }
         if in_archive {
             // (Windows' share sheet needs real files)
             quick.retain(|q| q.icon != L::Share2);
+        }
+        if studio {
+            v = tidy_separators(v);
         }
         own_access_keys(&mut v);
         Menu { quick, items: v }
@@ -1005,6 +1044,7 @@ impl FolderView {
         }
         let fallback = Rc::new(own_new_items(me));
         v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Yeni").into(), icon: icon(L::CirclePlus), items: Sub::Pending { key: "new", fallback: Some(fallback) }, click: None });
+        let tools_from = v.len();
         // (the archive's top level is the archive FILE, which exists: only a real folder is not inside one, issue 447)
         let in_archive = crate::archive_view::split(dir).is_some() && !dir.is_dir();
         if !in_archive {
@@ -1065,6 +1105,10 @@ impl FolderView {
                 v.push(Item::sub("Git", icon(L::GitBranch), git_items));
             }
         }
+        if crate::settings::studio_enabled() && !self.is_picking() {
+            let tools = v.split_off(tools_from);
+            push_group(&mut v, t!("Klasör araçları"), L::Wrench, tools);
+        }
         v.push(Item::Separator);
         v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         own_access_keys(&mut v);
@@ -1090,6 +1134,111 @@ impl FolderView {
     pub(crate) fn folder_properties(&self, cx: &mut App) {
         let Some(dir) = self.current_dir() else { return };
         crate::properties_view::open(vec![dir], self.images.clone(), cx);
+    }
+}
+
+fn push_group(root: &mut Vec<Item>, title: &'static str, glyph: L, rows: Vec<Item>) {
+    let mut rows = tidy_separators(rows);
+    if !rows.is_empty() {
+        own_access_keys(&mut rows);
+        root.push(Item::sub(title, icon(glyph), rows));
+    }
+}
+
+fn dimension_file(path: &std::path::Path) -> bool {
+    rf_win::fileactions::is_image(path) || path.extension().is_some_and(|ext|
+        ["psd", "psb", "svg", "svgz"].iter().any(|kind| ext.eq_ignore_ascii_case(kind)))
+}
+
+fn photoshop_size(header: &[u8; 26]) -> Option<(u32, u32)> {
+    if &header[..4] != b"8BPS" || !matches!(u16::from_be_bytes([header[4], header[5]]), 1 | 2) {
+        return None;
+    }
+    let w = u32::from_be_bytes(header[18..22].try_into().ok()?);
+    let h = u32::from_be_bytes(header[14..18].try_into().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+pub(crate) fn canvas_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    // The embedded Photoshop thumbnail can be much smaller than the document.
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("psd") || e.eq_ignore_ascii_case("psb")) {
+        use std::io::Read;
+        let mut header = [0u8; 26];
+        std::fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+        return photoshop_size(&header);
+    }
+    rf_win::look::decode::dimensions(path).or_else(|| image::image_dimensions(path).ok())
+}
+
+fn dimensions_text(paths: &[PathBuf], size: impl Fn(&std::path::Path) -> Option<(u32, u32)>) -> Result<String, String> {
+    let mut lines = Vec::with_capacity(paths.len());
+    for path in paths {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let (w, h) = size(path).ok_or_else(|| name.to_string())?;
+        lines.push(if paths.len() == 1 { format!("{w}x{h}") } else { format!("{name}\t{w}x{h}") });
+    }
+    Ok(lines.join("\r\n"))
+}
+
+fn copy_dimensions(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
+    let owner = window.window_handle();
+    let seq = rf_win::clipboard::sequence();
+    let task = cx.background_executor().spawn(async move { dimensions_text(&paths, canvas_size) });
+    cx.spawn(async move |cx| {
+        let result = task.await;
+        let _ = cx.update_window(owner, |_, w, cx| {
+            // A slow read must never overwrite something the user copied in the meantime.
+            if seq != rf_win::clipboard::sequence() {
+                return;
+            }
+            match result {
+                Ok(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                Err(file) => crate::prompt::notice(t!("Görsel boyutları okunamadı"), file, w, cx),
+            }
+        });
+    }).detach();
+}
+
+#[cfg(test)]
+mod studio_menu_tests {
+    use super::{photoshop_size, dimension_file, dimensions_text, push_group, Item, MenuIcon, Sub, L, PathBuf};
+
+    #[test]
+    fn photoshop_headers_give_the_canvas_width_before_height() {
+        let mut header = [0u8; 26];
+        header[..4].copy_from_slice(b"8BPS");
+        header[14..18].copy_from_slice(&2160u32.to_be_bytes());
+        header[18..22].copy_from_slice(&3840u32.to_be_bytes());
+        for version in [1, 2] {
+            header[5] = version;
+            assert_eq!(photoshop_size(&header), Some((3840, 2160)));
+        }
+        header[5] = 3;
+        assert_eq!(photoshop_size(&header), None);
+        header[5] = 1;
+        header[14..18].fill(0);
+        assert_eq!(photoshop_size(&header), None);
+    }
+
+    #[test]
+    fn dimensions_are_named_for_batches_and_never_silently_partial() {
+        let items = [PathBuf::from("Poster.PSB"), PathBuf::from("Export.png")];
+        assert!(items.iter().all(|p| dimension_file(p)));
+        assert!(!dimension_file(std::path::Path::new("Poster.psd.zip")));
+        assert_eq!(dimensions_text(&items[..1], |_| Some((2160, 3840))).unwrap(), "2160x3840");
+        assert_eq!(dimensions_text(&items, |_| Some((1200, 600))).unwrap(), "Poster.PSB\t1200x600\r\nExport.png\t1200x600");
+        assert_eq!(dimensions_text(&items, |p| (p == items[0]).then_some((10, 10))).unwrap_err(), "Export.png");
+    }
+
+    #[test]
+    fn empty_groups_are_omitted_and_commands_survive_grouping() {
+        let mut root = Vec::new();
+        push_group(&mut root, "Tools", L::Wrench, vec![Item::Separator]);
+        assert!(root.is_empty());
+        let row = Item::action("A", MenuIcon::None, |_, _| {});
+        push_group(&mut root, "Tools", L::Wrench, vec![Item::Separator, row.clone(), Item::Separator, row, Item::Separator]);
+        let [Item::Sub { items: Sub::Items(rows), .. }] = &root[..] else { panic!("missing group") };
+        assert!(matches!(&rows[..], [Item::Action { .. }, Item::Separator, Item::Action { .. }]));
     }
 }
 
@@ -1387,29 +1536,32 @@ impl FolderView {
                 crate::fluent_menu::without_stray_separators(keyed.into_iter().filter(|(k, _)| k.is_empty() || !left_out(k)).map(|(_, it)| it).collect())
             }
             BarMenu::Sort => {
-                // Files' layout: Sort ▸ / Group ▸, then the folder/file order; these apply to
-                // this folder only (each folder remembers its own) unless "sync" is on
-                let mut v = vec![
-                    Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx), self.property_sort_items(&me, cx))),
-                    Item::sub(t!("Gruplandır"), icon(L::ListTree), {
-                        // (the chosen property columns follow the fixed keys; none chosen: nothing is added)
-                        let mut g = group_items(&me, self.group, self.items_have_paths());
-                        g.extend(self.property_group_items(&me, cx));
-                        g
-                    }),
-                    Item::Separator,
-                ];
-                v.extend(order_items(&me, self.sort));
+                let studio = crate::settings::studio_enabled() && !self.is_picking();
+                let keys = sort_items(&me, self.sort, self.sort_offers(cx), self.property_sort_items(&me, cx));
+                let mut v = if studio { keys } else { vec![Item::sub(t!("Sırala"), icon(L::ArrowUpDown), keys)] };
+                if studio { v.push(Item::Separator); }
+                v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), {
+                    let mut g = group_items(&me, self.group, self.items_have_paths());
+                    g.extend(self.property_group_items(&me, cx));
+                    g
+                }));
+                let mut options = order_items(&me, self.sort);
                 // the "Recent changes heatmap": every item's box tinted by how lately it changed (as One Commander has it); for
                 // every folder, as the alternating rows are
-                v.push(Item::Separator);
-                v.push(
+                options.push(Item::Separator);
+                options.push(
                     Item::action(t!("Son değişiklikler ısı haritası"), icon(L::CalendarClock), |_, cx| crate::settings::update(cx, |s| s.heatmap = !s.heatmap))
                         .checked(cx.global::<crate::settings::Settings>().heatmap),
                 );
                 if !cx.global::<crate::settings::Settings>().sync_layout && matches!(self.location(), Location::Path(_) | Location::Shell { .. }) {
+                    options.push(Item::Separator);
+                    options.push(Item::action(t!("Tüm klasörler için varsayılan yap"), icon(L::CopyCheck), act(&me, |v, _, cx| v.make_layout_default(cx))));
+                }
+                if studio {
+                    v.push(Item::sub(t!("Sıralama seçenekleri"), icon(L::SlidersHorizontal), options));
+                } else {
                     v.push(Item::Separator);
-                    v.push(Item::action(t!("Tüm klasörler için varsayılan yap"), icon(L::CopyCheck), act(&me, |v, _, cx| v.make_layout_default(cx))));
+                    v.extend(options);
                 }
                 v
             }

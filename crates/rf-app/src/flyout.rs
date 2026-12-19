@@ -165,7 +165,9 @@ impl FlyoutView {
 
 impl Render for FlyoutView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::for_window(window);
+        let mut p = Palette::for_window(window);
+        let studio = self.key == "layout" && crate::settings::studio_enabled();
+        if studio { crate::workspace::studio_colors(&mut p); }
         let content = (self.body)(&p, window, cx);
         let vh = window.viewport_size().height;
         let width = self.width;
@@ -173,11 +175,12 @@ impl Render for FlyoutView {
         let fill = self.glass.as_ref().map(|g| glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| crate::theme::popup_fill(&p));
         v_flex()
             .size_full()
-            .when(self.explorer_style, |d| d.rounded(crate::theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg())
-            .when(!self.explorer_style, |d| d.when_some(fill, |d, f| d.bg(f)))
+            .when(studio || self.explorer_style, |d| d.rounded(crate::theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg())
+            .when(!studio && !self.explorer_style, |d| d.when_some(fill, |d, f| d.bg(f)))
             .track_focus(&self.focus)
             // (a window of its own, opened without the main window's root: the font chosen in Settings is set here, issue 913)
             .font_family(gpui_kit::component::theme::Theme::global(cx).font_family.clone())
+            .when(studio, |d| d.font_family("Inter"))
             .text_color(p.text)
             .on_key_down(|ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {

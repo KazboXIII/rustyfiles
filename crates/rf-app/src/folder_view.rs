@@ -37,6 +37,7 @@ pub(crate) mod prop_cols;
 /// The Photos layout: justified rows of pictures under month headers.
 mod photos;
 mod gallery;
+mod adaptive;
 /// Combined duration of selected media files for the status bar.
 mod sel_duration;
 pub(crate) use sel_duration::SelectionDuration;
@@ -1938,6 +1939,7 @@ pub struct FolderView {
     folder_sizes: std::collections::HashMap<PathBuf, DirSize>,
     /// Settings → Layout → "Adaptive": decide details/grid once this folder's listing is in.
     adaptive_pending: bool,
+    studio_adaptive: Option<adaptive::Layout>,
     pending_layout_properties: Option<(Option<String>, Option<String>)>,
     /// The view's first folder has been given its layout (with "sync layout" on, only that first one takes the shared layout).
     layout_seeded: bool,
@@ -2371,6 +2373,7 @@ impl FolderView {
             column_reads: ColumnReads::default(),
             folder_sizes: Default::default(),
             adaptive_pending: false,
+            studio_adaptive: None,
             pending_layout_properties: None,
             layout_seeded: false,
             layout_dir: None,
@@ -2814,13 +2817,21 @@ impl FolderView {
         .detach();
     }
 
+    // Virtual rows are rendered separately from the frame. Keep every
+    // Adaptive layout on the same palette as the surrounding Studio chrome.
+    fn folder_palette(&self, window: &Window) -> Palette {
+        let mut p = Palette::for_window(window);
+        if self.in_studio() { crate::workspace::studio_colors(&mut p); }
+        p
+    }
+
     fn render_col_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let list_text = crate::settings::list_text_px(window);
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
         let ext = ExtDisplay::from_settings(cx.global::<crate::settings::Settings>());
         let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
         let heat_now = cx.global::<crate::settings::Settings>().heatmap.then(now_ms);
-        let p = Palette::for_window(window);
+        let p = self.folder_palette(window);
         let compare_marks = self.compare_marks(cx);
         // (what a screen reader says after a name is made only while one is connected: it is a clock read and four strings a row)
         let a11y = window.is_a11y_active();
@@ -4301,7 +4312,7 @@ impl FolderView {
                     }
                     self.measure_all_for_size_sort(cx);
                     self.search_stage = None;
-                    self.apply_adaptive();
+                    self.apply_adaptive(cx);
                     self.load_ms = Some(self.load_started.elapsed().as_millis());
                     if trace_live() {
                         log::info!("live: listed {} entries in {} ms", self.entries.len(), self.load_started.elapsed().as_millis());
@@ -5056,7 +5067,14 @@ impl FolderView {
 
     /// Per-folder memory: the user changed the view, sort or grouping of this folder.
     fn remember_layout(&mut self, cx: &mut Context<Self>) {
-        self.adaptive_pending = false;
+        // Changing the sort or grouping needn't lock the current Adaptive
+        // result. Explicit view and size commands clear the choice first.
+        let auto = self.in_studio() && matches!(self.location(), Location::Path(_))
+            && !cx.global::<crate::settings::Settings>().sync_layout
+            && (self.adaptive_pending || self.studio_adaptive.is_some());
+        if !auto {
+            self.stop_adaptive();
+        }
         self.pending_layout_properties = None;
         // "the same layout in all folders": one layout, kept for every new tab and the next start (Threads report: the size went back
         // to the second step after a restart; nothing was saved at all)
@@ -5067,7 +5085,8 @@ impl FolderView {
         }
         match self.location().clone() {
             Location::Path(p) => {
-                let l = self.layout_now();
+                let mut l = self.layout_now();
+                if auto { l.view = adaptive::SAVED_VIEW; }
                 crate::layouts::set(&p, l, cx);
             }
             // each shell folder (a phone's DCIM, Camera…) keeps its own sort and layout too (issue 1084)
@@ -5094,6 +5113,7 @@ impl FolderView {
     /// adaptive choice once the listing is in). With "sync layout" on the tab keeps its own.
     fn apply_folder_layout(&mut self, cx: &mut Context<Self>) {
         let was_columns = self.view_mode == ViewMode::Columns;
+        self.stop_adaptive();
         self.apply_folder_layout_inner(cx);
         // Columns is a way of walking the tree, not a look of one folder: it stays on from folder to folder (issue 51: going up to
         // a shallow folder switched back to the details layout, the folder's own remembered one, and the arrow keys stopped walking).
@@ -5101,14 +5121,6 @@ impl FolderView {
         // a jump elsewhere (another drive, a place in the sidebar) gets that folder's own layout, else a folder's chosen layout was
         // lost on the way back (issue 254).
         let here = own_layout_key(self.location());
-        if self.in_studio() && matches!(self.location(), Location::Path(_))
-            && !cx.global::<crate::settings::Settings>().sync_layout
-            && here.as_ref().is_some_and(|key| crate::layouts::get(key, cx).is_none())
-        {
-            self.view_mode = ViewMode::Grid;
-            self.grid_style = GridStyle::Tiles;
-            self.adaptive_pending = false;
-        }
         let walking = columns_walk_continues(self.layout_dir.as_deref(), here.as_deref());
         self.layout_dir = here;
         if was_columns && walking {
@@ -5224,7 +5236,10 @@ enum KnownKind {
 /// Videos as a grid, Downloads newest first in date groups), else the defaults of Settings. True: adaptive, decided once listed.
 fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (crate::layouts::FolderLayout, bool) {
     match crate::layouts::get(p, cx) {
-            Some(l) => (l, false),
+            Some(l) => {
+                let adaptive = s.studio_view && l.view == adaptive::SAVED_VIEW;
+                (l, adaptive)
+            }
             // Adaptive, like Explorer's folder types: Pictures and Videos as a grid, Downloads
             // newest first in date groups (the rest is decided once the folder is listed)
             None if s.default_view == crate::settings::DefaultView::Adaptive && known_kind(p).is_some() => {
@@ -5244,7 +5259,7 @@ fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (
                         group_property: None,
                         photo_group_off: false,
                     },
-                    false,
+                    s.studio_view,
                 )
             }
             None => (
@@ -5273,10 +5288,11 @@ fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (
         }
 }
 
+static KNOWN_PATHS: std::sync::OnceLock<Vec<(PathBuf, KnownKind)>> = std::sync::OnceLock::new();
+
 fn known_kind(p: &std::path::Path) -> Option<KnownKind> {
     use rf_win::known::KnownFolder;
-    static PATHS: std::sync::OnceLock<Vec<(std::path::PathBuf, KnownKind)>> = std::sync::OnceLock::new();
-    let paths = PATHS.get_or_init(|| {
+    let paths = KNOWN_PATHS.get_or_init(|| {
         [(KnownFolder::Pictures, KnownKind::Pictures), (KnownFolder::Videos, KnownKind::Pictures), (KnownFolder::Downloads, KnownKind::Downloads)]
             .into_iter()
             .filter_map(|(k, kind)| k.path().map(|p| (p, kind)))
@@ -5294,12 +5310,61 @@ fn known_kind(p: &std::path::Path) -> Option<KnownKind> {
 }
 
 impl FolderView {
-    /// Adaptive layout: a folder of mostly pictures and videos opens as a grid.
-    fn apply_adaptive(&mut self) {
+    fn stop_adaptive(&mut self) {
+        self.adaptive_pending = false;
+        self.studio_adaptive = None;
+    }
+
+    pub(crate) fn studio_adaptive_reason(&self) -> Option<&'static str> {
+        self.studio_adaptive.map(adaptive::Layout::reason)
+    }
+
+    /// Resume Adaptive here without changing defaults, sorting or any sibling.
+    pub(crate) fn studio_use_adaptive(&mut self, cx: &mut Context<Self>) {
+        let Location::Path(path) = self.location() else { return };
+        if !self.in_studio() || cx.global::<crate::settings::Settings>().sync_layout { return; }
+        let path = path.clone();
+        if std::mem::take(&mut self.photo_group) && self.group == GroupBy::Month {
+            self.group = GroupBy::None;
+            self.rebuild_visible();
+        }
+        self.adaptive_pending = true;
+        if !self.loading { self.apply_adaptive(cx); }
+        let mut layout = self.layout_now();
+        layout.view = adaptive::SAVED_VIEW;
+        crate::layouts::set(&path, layout, cx);
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn apply_adaptive(&mut self, cx: &App) {
         if !self.adaptive_pending {
             return;
         }
         self.adaptive_pending = false;
+        if self.in_studio() && let Location::Path(path) = self.location() {
+            // A folder explicitly switched to Adaptive can be the very first
+            // one. Don't initialize the shell's known-folder cache on click.
+            let downloads = if KNOWN_PATHS.get().is_some() {
+                known_kind(path) == Some(KnownKind::Downloads)
+            } else {
+                self.places.read(cx).user_folders.iter().any(|(kind, place)| {
+                    *kind == rf_win::KnownFolder::Downloads && place.path == *path
+                })
+            };
+            let layout = if downloads {
+                adaptive::Layout::Downloads
+            } else {
+                adaptive::choose(&self.entries, cx.global::<crate::settings::Settings>().show_thumbnails)
+            };
+            let (mode, style, size) = layout.view();
+            self.view_mode = mode;
+            self.grid_style = style;
+            if let Some(size) = size { self.grid_size = size; }
+            self.studio_adaptive = Some(layout);
+            return;
+        }
+        // Classic Adaptive uses its original media threshold.
         let files: Vec<&Entry> = self.entries.iter().filter(|e| !e.is_dir()).collect();
         let media = files
             .iter()
@@ -5905,6 +5970,7 @@ impl FolderView {
             }
             _ => return,
         }
+        self.stop_adaptive();
         self.remember_layout(cx);
         cx.notify();
     }
@@ -5919,6 +5985,7 @@ impl FolderView {
             let n = (self.grid_size as i32 + delta).clamp(0, GRID_SIZES.len() as i32 - 1) as u8;
             if n != self.grid_size {
                 self.grid_size = n;
+                self.stop_adaptive();
                 self.remember_layout(cx);
                 cx.notify();
             }
@@ -5944,6 +6011,7 @@ impl FolderView {
         let n = (self.grid_size as i32 + delta).clamp(0, GRID_SIZES.len() as i32 - 1) as u8;
         if n != self.grid_size {
             self.grid_size = n;
+            self.stop_adaptive();
             self.remember_layout(cx);
             cx.notify();
         }
@@ -6011,9 +6079,10 @@ impl FolderView {
         let width = if view.size.width > px(1.) { f32::from(view.size.width) } else { f32::from(self.content_width) };
         let first = self.list_cols.partition_point(|&(x, w)| x + w < off);
         let last = self.list_cols.partition_point(|&(x, _)| x <= off + width);
+        let p = self.folder_palette(window);
         let mut g = GridCellCtx {
             hover_select: cx.global::<crate::settings::Settings>().select_on_hover,
-            p: Palette::for_window(window),
+            p,
             tile_w: px(LIST_COL_MIN),
             row_h,
             thumb_px: picture_px(self.grid_thumb_px(), px(20.), window.scale_factor()),
@@ -6021,7 +6090,7 @@ impl FolderView {
             visual_px: px(20.),
             ext,
             renamed: self.renamed.clone(),
-            hover: Palette::for_window(window).hover,
+            hover: p.hover,
             compare_marks: self.compare_marks(cx),
             heat_now: cx.global::<crate::settings::Settings>().heatmap.then(now_ms),
             a11y: window.is_a11y_active(),
@@ -6196,7 +6265,9 @@ impl FolderView {
     /// View + grid look (Cards and List are grid styles).
     pub fn set_layout(&mut self, m: ViewMode, style: GridStyle, cx: &mut Context<Self>) {
         let style = if m == ViewMode::Grid { style } else { self.grid_style };
-        if self.view_mode != m || self.grid_style != style {
+        let pin_current = self.in_studio() && (self.adaptive_pending || self.studio_adaptive.is_some());
+        if self.view_mode != m || self.grid_style != style || pin_current {
+            self.stop_adaptive();
             let was_photos = self.photos();
             self.view_mode = m;
             self.grid_style = style;
@@ -6252,8 +6323,7 @@ impl FolderView {
     fn render_photo_units(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let layout = self.photo_layout_now();
         let gallery = self.gallery();
-        let mut p = Palette::for_window(window);
-        if gallery { crate::workspace::studio_colors(&mut p); }
+        let p = self.folder_palette(window);
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
         let scale = window.scale_factor();
         let step = GRID_SIZES[self.grid_size as usize].2;
@@ -6340,7 +6410,7 @@ impl FolderView {
     fn render_grid_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
         let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
-        let p = Palette::for_window(window);
+        let p = self.folder_palette(window);
         let cols = self.grid_cols.max(1);
         let (tile_w, row_h, thumb_px) = (self.grid_tile_w(), self.grid_row_h(), self.grid_thumb_px());
         let style = self.grid_style;
@@ -9795,7 +9865,7 @@ impl FolderView {
                 return vec![div().h(row_h).w_full().into_any_element()];
             }
         }
-        let p = Palette::for_window(window);
+        let p = self.folder_palette(window);
         // the items a copy or a move is still writing here (a folder copied in shows up before its files are all in)
         let arriving = self.location().path().map(crate::status_center::arriving_names_in).unwrap_or_default();
         let list_text = crate::settings::list_text_px(window);
@@ -13215,8 +13285,7 @@ impl Render for FolderView {
                 }
             });
         }
-        let mut p = Palette::for_window(window);
-        if self.in_studio() { crate::workspace::studio_colors(&mut p); }
+        let p = self.folder_palette(window);
         if self.view_mode == ViewMode::Details {
             self.refresh_auto_cols(window, cx);
         }
