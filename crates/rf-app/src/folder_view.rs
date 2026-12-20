@@ -2845,7 +2845,9 @@ impl FolderView {
             let cat = parent.as_deref().map_or_else(|| icons::category(e), |d| self.images.update(cx, |c, cx| c.entry_category(d, e, cx)));
             // (a folder shows what is in it, as in Details)
             let previews = cx.global::<crate::settings::Settings>().show_thumbnails;
-            let shell_icon = parent.and_then(|d| self.images.update(cx, |c, cx| c.row_picture(&d, e, previews, cx)));
+            let tag = self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx));
+            let tint = tag.filter(|_| self.in_studio());
+            let shell_icon = parent.filter(|_| tint.is_none()).and_then(|d| self.images.update(cx, |c, cx| c.row_picture(&d, e, previews, cx)));
             let overlay = self.overlay_of(ei, px(16.), cx);
             let e = &self.entries[ei as usize];
             let is_dir = e.is_dir();
@@ -2927,12 +2929,12 @@ impl FolderView {
                     .child(div().flex_shrink_0().relative().on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.icon_hit = true)).child(download_marked(link_marked(
                         faded(match &shell_icon {
                             Some(im) => img(im.clone()).size(px(16.)).flex_shrink_0().into_any_element(),
-                            None => crate::settings::loading_icon(icons::icon_for(cat), px(16.), theme::kind_color(cat, p.dark), is_dir),
+                            None => entry_glyph(cat, px(16.), tint, p.dark, is_dir),
                         }, dim, px(16.)),
                         px(16.),
                         e.link,
                         overlay,
-                    ), self.part_frac(ei))).when_some(self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx)), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
+                    ), self.part_frac(ei))).when_some(tag.filter(|_| tint.is_none()), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
                     .child(name_el)
                     .children(compare_marks.as_ref().and_then(|m| self.compare_mark_of(m, ei)).map(|m| compare::badge(m, vi)))
                     .when(is_dir, |d| d.child(Icon::new(L::ChevronRight).size(px(12.)).text_color(p.text_tertiary)))
@@ -6538,13 +6540,15 @@ impl FolderView {
             thumb
         };
         let is_thumb = icons::has_thumbnail(e) && !placeholder;
+        let tag = self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx));
+        // Real previews retain their colors. Only substitute a tintable glyph for a file-type or folder icon.
+        let tint = tag.filter(|_| self.in_studio() && !(thumbs_on && is_thumb && thumb.is_some()));
+        let thumb = thumb.filter(|_| tint.is_none());
         // The Photos layout draws a picture at its row's own size, not in a square box (`photo_cell`).
         if style == GridStyle::Photos && !e.is_dir() && matches!(cat, Category::Image | Category::Video) {
-            return Some(self.photo_cell(vi, ei, part, thumb, is_thumb, cat, dim, g, cx));
+            return Some(self.photo_cell(vi, ei, part, thumb, is_thumb, cat, tint, dim, g, cx));
         }
-        // a tagged item keeps the color of its first tag as a dot on its icon's corner (the sidebar tree and the Details list have
-        // it too: issue 1011)
-        let tag_dot = self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx));
+        let tag_dot = tag.filter(|_| tint.is_none());
         // (and the picture's own drawn size inside the square box: the corner play mark sits on the picture, not on the box)
         let studio_tile = self.gallery();
         let studio_image = studio_tile.then(|| thumb.clone()).flatten();
@@ -6562,7 +6566,7 @@ impl FolderView {
                 (pic, visual_px, (fw, fh))
             }
             None => (
-                crate::settings::loading_icon(icons::icon_for(cat), visual_px * 0.6, theme::kind_color(cat, p.dark), e.is_dir()),
+                entry_glyph(cat, if studio_tile && tint.is_some() { px(44.) } else { visual_px * 0.6 }, tint, p.dark, e.is_dir()),
                 visual_px * 0.6,
                 (visual_px, visual_px),
             ),
@@ -6895,7 +6899,7 @@ impl FolderView {
     /// picture's own shape, so nothing is cropped but a pixel or two), a play mark on a video, the checkbox and the selection ring.
     /// `real`: `thumb` is the picture's own thumbnail, whose shape the layout learns (not Windows' icon while it is made).
     #[allow(clippy::too_many_arguments)]
-    fn photo_cell(&mut self, vi: usize, ei: u32, part: Option<usize>, thumb: Option<Arc<RenderImage>>, real: bool, cat: Category, dim: bool, g: &GridCellCtx, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn photo_cell(&mut self, vi: usize, ei: u32, part: Option<usize>, thumb: Option<Arc<RenderImage>>, real: bool, cat: Category, tint: Option<Hsla>, dim: bool, g: &GridCellCtx, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = g.p;
         let (w, h) = (g.tile_w, g.row_h - px(4.));
         let selected = self.selected.contains(&ei);
@@ -6909,7 +6913,7 @@ impl FolderView {
             }
             // (Windows' icon for the type while the picture is made: small and in the middle, not stretched over the cell)
             Some(im) => centered(img(im).size(px(40.)).object_fit(ObjectFit::Contain).into_any_element()),
-            None => centered(crate::settings::loading_icon(icons::icon_for(cat), w.min(h) * 0.4, theme::kind_color(cat, p.dark), false)),
+            None => centered(entry_glyph(cat, w.min(h) * 0.4, tint, p.dark, false)),
         };
         let show_checkboxes = cx.global::<crate::settings::Settings>().show_checkboxes;
         let corner_check = (show_checkboxes && !renaming_here).then(|| self.selection_check(vi, selected, "cellgrp", &p, cx));
@@ -10002,7 +10006,9 @@ impl FolderView {
             let name: SharedString = crate::rtl::display_text(&self.row_label(e, ext, renamed.as_ref())).into();
             // a folder's row shows what is in it (Settings › "Show thumbnails"), a file's its icon
             let previews = cx.global::<crate::settings::Settings>().show_thumbnails;
-            let shell_icon = parent.and_then(|d| self.images.update(cx, |c, cx| c.row_picture(&d, e, previews, cx)));
+            let tag_path = self.path_of(ei);
+            let tint = tag_path.as_deref().filter(|_| self.in_studio()).and_then(|path| crate::tags::first_color(path, cx));
+            let shell_icon = parent.filter(|_| tint.is_none()).and_then(|d| self.images.update(cx, |c, cx| c.row_picture(&d, e, previews, cx)));
             let overlay = self.overlay_of(ei, px(16.), cx);
             let e = &self.entries[ei as usize];
             let git_state = self.git.as_ref().and_then(|g| rf_win::git::state_for_child(g, self.parent_of(ei)?, &e.name));
@@ -10063,7 +10069,7 @@ impl FolderView {
                 .collect();
             let tag_cell = col_tags.then(|| {
                 let store = &cx.global::<crate::tags::Tags>().0;
-                let ids: Vec<u32> = self.path_of(ei).map(|path| store.tags_of(&path).to_vec()).unwrap_or_default();
+                let ids = tag_path.as_deref().map(|path| store.tags_of(path)).unwrap_or_default();
                 let mut cell = h_flex().w(px(cw[4])).flex_shrink_0().px_2().gap_1().items_center().overflow_hidden().text_color(p.text_secondary);
                 for (i, id) in ids.iter().enumerate() {
                     if let Some(d) = store.def(*id) {
@@ -10075,18 +10081,12 @@ impl FolderView {
                 }
                 cell
             });
-            let tag_dots = (!col_tags).then_some(()).and(self.path_of(ei)).and_then(|path| {
+            let tag_dots = tag_path.as_deref().filter(|_| !col_tags).and_then(|path| {
                 let store = &cx.global::<crate::tags::Tags>().0;
-                let ids = store.tags_of(&path);
-                (!ids.is_empty()).then(|| {
-                    let mut row = h_flex().gap_0p5().flex_shrink_0();
-                    for id in ids {
-                        if let Some(d) = store.def(*id) {
-                            row = row.child(div().size(px(8.)).rounded_full().bg(crate::tags::color(d.color)));
-                        }
-                    }
-                    row
-                })
+                // Studio's icon already shows the first defined tag. Keep the remaining colors beside the name.
+                let mut colors = store.tags_of(path).iter().filter_map(|id| store.def(*id)).skip(usize::from(tint.is_some())).peekable();
+                colors.peek()?;
+                Some(h_flex().gap_0p5().flex_shrink_0().children(colors.map(|d| div().size(px(8.)).rounded_full().bg(crate::tags::color(d.color)))))
             });
             // OneDrive & co. (Files' sync status): online-only = cloud, always kept here = check.
             // A plain local item beside a sync folder has no sync state and the cell stays blank
@@ -10292,7 +10292,7 @@ impl FolderView {
                                 // (an animated pack icon plays only with an element id, as in `grid_cell`)
                                 Some(im) if im.frame_count() > 1 => img(im.clone()).size(px(16.)).flex_shrink_0().id(("anim-row-icon", ei as usize)).into_any_element(),
                                 Some(im) => img(im.clone()).size(px(16.)).flex_shrink_0().into_any_element(),
-                                None => crate::settings::loading_icon(icons::icon_for(cat), px(16.), theme::kind_color(cat, p.dark), e.is_dir()),
+                                None => entry_glyph(cat, px(16.), tint, p.dark, e.is_dir()),
                             }, dim, px(16.)),
                             px(16.),
                             e.link,
@@ -14625,6 +14625,14 @@ mod rename_name_tests {
 /// The square another program's overlay picture is drawn in, at the bottom left of an icon drawn `size` wide.
 fn overlay_box(size: Pixels) -> Pixels {
     size.min(px(48.))
+}
+
+// A tagged glyph is the final icon, so the Windows placeholder setting must not hide it.
+fn entry_glyph(cat: Category, size: Pixels, tint: Option<Hsla>, dark: bool, is_dir: bool) -> AnyElement {
+    match tint {
+        Some(color) => Icon::new(icons::icon_for(cat)).size(size).flex_shrink_0().text_color(color).into_any_element(),
+        None => crate::settings::loading_icon(icons::icon_for(cat), size, theme::kind_color(cat, dark), is_dir),
+    }
 }
 
 /// `icon` with the marks drawn over it: another program's overlay (`overlay`, icon-sized with its mark in a corner, as Explorer draws

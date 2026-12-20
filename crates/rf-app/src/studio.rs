@@ -372,7 +372,9 @@ impl Workspace{
         let v=self.active_tab().read(cx);
         let target=v.preview_target();
         let current=v.location().path().map(Path::to_path_buf);
-        let selection=v.selection_paths();
+        let selection = if matches!(v.location(), Location::Home) {
+            target.iter().map(|(path, _)| path.clone()).collect()
+        } else { v.selection_paths() };
         let mut groups:Vec<_>=v.revisions.iter().filter_map(|(key,items)|
             v.entries.get(*key as usize).map(|entry| (entry.name.clone(),items.clone()))).collect();
         let current_id=v.cursor_entry();
@@ -393,67 +395,93 @@ impl Workspace{
             let sending = self.studio.phone.busy();
             let split = self.tabs[self.active].right.is_some();
             let commands = self.studio.commands;
-            let compact = width < 305.;
-            let inset = if compact { 8. } else { 12. };
+            let compact = width < 300.;
             let (hover, pressed, ring) = (p.hover, p.pressed, p.accent);
-            let tool = |id: &'static str, icon: L, title: SharedString, help: &'static str, toggle: Option<bool>| {
-                let row = h_flex().id(id).tab_index(0).aria_label(title.clone()).aria_description(help)
-                    .w_full().min_w_0().flex_shrink_0().cursor_pointer()
-                    .px(px(inset - 1.)).py(px(if compact { 9. } else { 11. }))
-                    .gap(px(if compact { 9. } else { 12. })).rounded(px(9.))
+            let control = |id: &'static str, label: &'static str| {
+                div().id(id).role(Role::Button).tab_index(0).aria_label(label)
+                    .min_w_0().flex_shrink_0().cursor_pointer().rounded(px(10.))
                     .border_1().border_color(gpui_kit::transparent_black())
                     .focus_visible(move |s| s.border_color(ring))
                     .hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed))
-                    .child(h_flex().justify_center().flex_shrink_0().text_color(p.accent)
-                        .when(!compact, |d| d.size(px(32.)).rounded(px(8.)).bg(crate::theme::wash(p.card_bg, p.accent, 0.1)))
-                        .child(Icon::new(icon).size(px(if compact { 16. } else { 18. }))))
-                    .child(v_flex().flex_1().min_w_0().gap(px(3.))
-                        .child(div().text_size(px(13.5)).line_height(px(18.)).font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text).child(title))
-                        .child(hint(help, p).w_full().whitespace_normal().line_height(px(16.))));
-                if let Some(on) = toggle {
-                    row.role(Role::Switch).aria_toggled(if on { Toggled::True } else { Toggled::False })
-                        .child(h_flex().w(px(30.)).h(px(17.)).px(px(2.)).flex_shrink_0().rounded_full()
-                            .border_1().border_color(if on { p.accent } else { p.text_tertiary })
-                            .when(on, |d| d.justify_end().bg(p.accent))
-                            .child(div().size(px(11.)).rounded_full().bg(if on { p.card_bg } else { p.text_secondary })))
-                } else {
-                    row.role(Role::Button)
-                        .child(Icon::new(L::ChevronRight).size(px(14.)).text_color(p.text_tertiary))
-                }
             };
-            let divider = || div().mx(px(inset)).my(px(8.)).h(px(1.)).flex_shrink_0().bg(p.divider);
-            box_ = box_.gap(px(2.)).px(px(pad - inset))
-                .child(tool("studio-projects", L::FolderOpen, t!("Projeler").into(), t!("Sekmeleri ve filtreleri kaydedin veya yeniden açın."), None)
+            let name = |label: &'static str| div().text_size(px(13.5)).line_height(px(18.))
+                .font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(label);
+            let help = |s: &'static str| hint(s, p).w_full().whitespace_normal().line_height(px(16.));
+            let arrow = || Icon::new(L::ChevronRight).size(px(14.)).text_color(p.text_tertiary);
+            let switch = |on: bool| h_flex().w(px(28.)).h(px(16.)).px(px(2.)).flex_shrink_0().rounded_full()
+                .border_1().border_color(if on { p.accent } else { p.text_tertiary })
+                .when(on, |d| d.justify_end().bg(p.accent))
+                .child(div().size(px(10.)).rounded_full().bg(if on { p.card_bg } else { p.text_secondary }));
+            let tile = |id: &'static str, glyph: L, tint: Hsla, label: &'static str, description: &'static str, on: Option<bool>, count: Option<usize>| {
+                control(id, label).aria_description(description).flex().min_w_0().gap(px(if compact { 10. } else { 9. }))
+                    .when(compact, |d| d.items_center().py(px(10.)).px(px(8.)))
+                    .when(!compact, |d| d.flex_col().p(px(13.)).bg(p.tile_bg))
+                    .when_some(on, |d, active| d.role(Role::Switch).aria_toggled(if active { Toggled::True } else { Toggled::False }))
+                    .child(h_flex().justify_between().when(!compact, |d| d.w_full())
+                        .child(Icon::new(glyph).size(px(if compact { 18. } else { 21. })).text_color(tint))
+                        .when(!compact, |d| if let Some(active) = on { d.child(switch(active)) } else { d.child(arrow()) }))
+                    .child(v_flex().min_w_0().gap(px(4.)).when(compact, |d| d.flex_1())
+                        .child(h_flex().gap_1().child(name(label)).when_some(count, |d, n|
+                            d.child(div().text_size(px(12.)).text_color(p.accent).child(n.to_string()))))
+                        .child(help(description)))
+                    .when(compact, |d| if let Some(active) = on { d.child(switch(active)) } else { d.child(arrow()) })
+            };
+            let tint = |dark, light| rgb(if p.dark { dark } else { light }).into();
+            let projects_help = t!("Sekmeleri ve filtreleri kaydedin veya yeniden açın.");
+            let projects = v_flex().w_full().flex_shrink_0().rounded(px(12.)).bg(crate::theme::wash(p.card_bg, p.accent, 0.09))
+                .child(control("studio-projects", t!("Projeler")).aria_description(projects_help)
+                    .flex().flex_col().gap(px(5.)).p(px(13.))
+                    .child(h_flex().gap(px(9.)).child(Icon::new(L::FolderOpen).size(px(20.)).text_color(p.accent))
+                        .child(name(t!("Projeler")).flex_1()).child(arrow()))
+                    .child(help(projects_help))
                     .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(1, cx))))
-                .child(tool("studio-stacks", L::Layers, t!("Sürümler").into(),
+                .child(control("studio-save-now", t!("Çalışma alanını kaydet"))
+                    .mx(px(13.)).mb(px(13.)).py(px(7.)).flex().items_center().justify_center().gap(px(6.))
+                    .rounded(px(7.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(p.accent)
+                    .bg(crate::theme::wash(p.card_bg, p.accent, 0.19))
+                    .hover(move |s| s.bg(crate::theme::wash(pressed, ring, 0.18)))
+                    .child(Icon::new(L::Plus).size(px(14.))).child(t!("Çalışma alanını kaydet"))
+                    .on_click(cx.listener(|ws, _, w, cx| ws.save_studio(w, cx))));
+            let in_folder = current.is_some();
+            let tools = div().w_full().flex_shrink_0().grid().grid_cols(if compact { 1 } else { 2 })
+                .gap(px(if compact { 2. } else { 10. }))
+                .child(tile("studio-stacks", L::Layers, tint(0xc1a2ff, 0x7740bc), t!("Sürümler"),
                     if stacked { t!("Tüm sürümleri ayrı ayrı gösterin.") }
-                    else { t!("Logo_v1 ve Logo_v2 gibi dosyaları gruplayın.") }, Some(stacked))
+                    else { t!("Logo_v1 ve Logo_v2 gibi dosyaları gruplayın.") }, in_folder.then_some(stacked), None)
                     .on_click(cx.listener(move |ws, _, _, cx| {
-                        ws.with_tab(cx, |v, cx| v.group_revisions(!stacked, cx));
-                        if !stacked { ws.studio_panel(4, cx); } else { cx.notify(); }
+                        if in_folder { ws.with_tab(cx, |v, cx| v.group_revisions(!stacked, cx)); }
+                        if !stacked || !in_folder { ws.studio_panel(4, cx); } else { cx.notify(); }
                     })))
-                .child(tool("studio-watch", L::Video,
-                    if watching { format!("{}  ·  {}", t!("Renderlar"), self.studio.total).into() } else { t!("Renderlar").into() },
+                .child(tile("studio-watch", L::Video, tint(0xffbc71, 0xa85a08), t!("Renderlar"),
                     if watching { t!("Son renderları bulun veya izlemeyi durdurun.") }
-                    else { t!("Yeni renderlar için çıktı klasörünü izleyin.") }, None)
+                    else { t!("Yeni renderlar için bir klasörü izleyin.") }, None, watching.then_some(self.studio.total))
                     .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(2, cx))))
-                .child(divider())
-                .child(tool("studio-phone", L::Send, if sending { t!("Telefona gönderiliyor…") } else { t!("Telefona gönder") }.into(),
+                .child(tile("studio-phone", L::Send, tint(0x70d4c2, 0x097966),
+                    if sending { t!("Telefona gönderiliyor…") } else { t!("Telefona gönder") },
                     if sending { t!("Aktarımı izleyin veya iptal edin.") }
-                    else { t!("Dosyaları seçip LocalSend’de telefonunuzu seçin.") }, None)
+                    else { t!("Dosyaları seçip LocalSend’de telefonunuzu seçin.") }, None, None)
                     .on_click(cx.listener(|ws, _, _, cx| ws.show_phone(cx))))
-                .child(tool("studio-k3", L::MessageSquare, t!("K3 taslağı").into(), t!("İnceleme taslağı için dosya ve temsilci seçin."), None)
-                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(3, cx))))
-                .child(divider())
-                .child(tool("studio-commands", L::Wrench, t!("Dosya komutları").into(),
-                    if commands { t!("Kopyala, yeniden adlandır ve sil araçlarını gizleyin.") }
-                    else { t!("Kopyala, yeniden adlandır ve sil araçlarını gösterin.") }, Some(commands))
-                    .on_click(cx.listener(|ws, _, _, cx| { ws.studio.commands = !ws.studio.commands; cx.notify(); })))
-                .child(tool("studio-tab-actions", L::Columns2, t!("Sekme eylemleri").into(),
-                    if split { t!("Bölmeleri yan yana veya alt alta düzenleyin.") }
-                    else { t!("Görünümü bölün veya yeni pencere açın.") }, None)
-                    .on_click(cx.listener(|ws, _, w, cx| ws.tab_actions_menu(w, cx))));
+                .child(tile("studio-k3", L::MessageSquare, p.accent, t!("K3 taslağı"),
+                    t!("Dosyaları ve inceleyecek kişiyi seçin."), None, None)
+                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(3, cx))));
+            let row = |id: &'static str, icon: L, label: &'static str, description: &'static str| control(id, label).aria_description(description)
+                .flex().items_center().gap(px(10.)).p(px(9.))
+                .child(Icon::new(icon).size(px(17.)).text_color(p.text_secondary))
+                .child(v_flex().flex_1().min_w_0().gap(px(3.)).child(name(label)).child(help(description)));
+            box_ = box_.gap(px(10.)).child(projects).child(tools)
+                .child(div().mt(px(9.)).mb(px(2.)).text_size(px(10.5)).text_color(p.text_tertiary)
+                    .font_weight(FontWeight::SEMIBOLD).child(t!("Düzen").to_uppercase()))
+                .child(v_flex().flex_shrink_0().mx(px(-9.))
+                    .child(row("studio-commands", L::Wrench, t!("Dosya komutları"),
+                        if commands { t!("Kopyala, yeniden adlandır ve sil araçlarını gizleyin.") }
+                        else { t!("Kopyala, yeniden adlandır ve sil araçlarını gösterin.") })
+                        .role(Role::Switch).aria_toggled(if commands { Toggled::True } else { Toggled::False })
+                        .child(switch(commands))
+                        .on_click(cx.listener(|ws, _, _, cx| { ws.studio.commands = !ws.studio.commands; cx.notify(); })))
+                    .child(row("studio-tab-actions", L::Columns2, t!("Sekme eylemleri"),
+                        if split { t!("Bölmeleri yan yana veya alt alta düzenleyin.") }
+                        else { t!("Görünümü bölün veya yeni pencere açın.") })
+                        .child(arrow()).on_click(cx.listener(|ws, _, w, cx| ws.tab_actions_menu(w, cx)))));
         } else if panel==1{
             box_=box_.child(chip("save-studio",t!("Çalışma alanını kaydet"),true,p).on_click(cx.listener(|ws,_,w,cx|ws.save_studio(w,cx))))
                 .child(hint(t!("Sekmeler, bölmeler, filtreler ve seçimler"),p));
@@ -482,7 +510,24 @@ impl Workspace{
             if let Some(dir)=current && Some(&dir)!=watched.as_ref(){
                 box_=box_.child(chip("follow-current",t!("Bu klasörü izle"),true,p)
                     .on_click(cx.listener(move|ws,_,_,cx|ws.watch_renders(Some(dir.clone()),cx))));
-            }else if watched.is_none(){box_=box_.child(hint(t!("Bir klasör açın"),p))}
+            } else if watched.is_none() {
+                box_ = box_.child(chip("choose-watch", t!("İzlenecek klasörü seçin"), true, p)
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        let (tx, rx) = futures::channel::oneshot::channel();
+                        rf_win::sta::run(move |owner| {
+                            let _ = tx.send(rf_win::dialogs::pick(owner, t!("İzlenecek klasörü seçin"), rf_win::dialogs::Pick::Folder));
+                        });
+                        cx.spawn(async move |me, cx| {
+                            if let Ok(Some(dir)) = rx.await {
+                                let _ = me.update(cx, |ws, cx| {
+                                    if ws.studio.panel == 2 && ws.studio.watching.is_none() {
+                                        ws.watch_renders(Some(dir), cx);
+                                    }
+                                });
+                            }
+                        }).detach();
+                    })));
+            }
             for (ix,path) in self.studio.arrivals.iter().cloned().enumerate(){
                 box_=box_.child(line(("arrival",ix),title(&path),p).on_click(cx.listener(move|ws,_,w,cx|ws.studio_show(path.clone(),w,cx))));
             }
@@ -502,6 +547,16 @@ impl Workspace{
             }
         }else if panel==5{
             box_=box_.child(self.phone_view(selection,p,cx));
+        } else if panel == 4 && current.is_none() {
+            box_ = box_.child(hint(t!("Sürümleri gruplamak için bir klasör açın."), p));
+            for (i, pin) in self.places.read(cx).pinned.iter().enumerate() {
+                let path = pin.path.clone();
+                box_ = box_.child(line(("studio-version-folder", i), places::pin_title(pin), p)
+                    .on_click(cx.listener(move |ws, _, w, cx| {
+                        ws.navigate(Location::Path(path.clone()), w, cx);
+                        ws.with_tab(cx, |v, cx| v.group_revisions(true, cx));
+                    })));
+            }
         }else if panel==4{
             box_=box_.child(hint(t!("En yüksek sürüm görünür. Tümünü göstermek için bir dosya seçin."),p));
             if groups.is_empty(){box_=box_.child(hint(t!("Örnek: Coast_v01.png, Coast_v02.png"),p));}

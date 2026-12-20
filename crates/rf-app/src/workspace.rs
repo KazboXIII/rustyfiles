@@ -8353,6 +8353,8 @@ impl Workspace {
         let windows_icons = !studio && (windows_theme || cx.global::<crate::settings::Settings>().sidebar_windows_icons);
         let windows_home = windows_icons && matches!(&target, Location::Home);
         let recycle_icon_watch = windows_icons && matches!(&target, Location::RecycleBin);
+        let tag = target3.path().filter(|p| p.parent().is_some()).and_then(|p| crate::tags::first_color(p, cx));
+        let tint = tag.filter(|_| studio);
         let shell_icon = if windows_icons {
             let icon_px = if rail { 18 } else { 16 };
             match &target {
@@ -8378,7 +8380,7 @@ impl Workspace {
                     })
                 }
             }
-        } else if themed.is_none() && theme_names == crate::icon_theme::FOLDER_NAMES {
+        } else if tint.is_none() && themed.is_none() && theme_names == crate::icon_theme::FOLDER_NAMES {
             let icon_px = if rail { 18 } else { 16 };
             target.path().and_then(|path| {
                 self.images.update(cx, |images, cx| images.custom_folder_icon_ui(path, icon_px, cx))
@@ -8386,7 +8388,6 @@ impl Workspace {
         } else {
             None
         };
-        let tag_dot = target3.path().filter(|p| p.parent().is_some()).and_then(|p| crate::tags::first_color(p, cx));
         // the row's place among the places for the keyboard (Settings → "tab_focus_cycle"), and its ring when the keyboard is on it
         let kb_ix = {
             let mut rows = self.sidebar_kb_rows.borrow_mut();
@@ -8439,10 +8440,10 @@ impl Workspace {
                         None => match shell_icon {
                             Some(image) => img(image).size(px(icon_px)).into_any_element(),
                             None if windows_home => crate::icons::windows_home_icon(px(icon_px)),
-                            None => Icon::new(icon).size(px(icon_px)).text_color(icon_color).into_any_element(),
+                            None => Icon::new(icon).size(px(icon_px)).text_color(tint.unwrap_or(icon_color)).into_any_element(),
                         },
                     })
-                    .when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg)))
+                    .when_some(tag.filter(|_| !studio), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg)))
                     .when_some(letter, |d, l| {
                         d.child(
                             div()

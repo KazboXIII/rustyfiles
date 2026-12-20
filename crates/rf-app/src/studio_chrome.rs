@@ -23,10 +23,20 @@ fn rail_button(id: &'static str, icon: L, text: &'static str, on: bool, p: &Pale
         .child(div().flex_1().min_w_0().truncate().child(text))
 }
 
-fn section(title: &'static str, p: &Palette) -> Div {
-    h_flex().w_full().h(px(37.)).mt(px(11.)).px_3().flex_shrink_0().justify_between()
+fn section(key: &'static str, title: &'static str, p: &Palette, settings: &Settings) -> (Div, bool) {
+    let expanded = !settings.sidebar_section_folded(key);
+    let (hover, text, ring) = (p.hover, p.text_secondary, p.accent);
+    let toggle = h_flex().id(ElementId::Name(format!("studio-fold-{key}").into()))
+        .tab_index(0).role(Role::Button).aria_label(title).aria_expanded(expanded)
+        .flex_1().min_w_0().h_full().gap(px(12.)).px(px(11.)).rounded(px(8.)).cursor_pointer()
+        .border_1().border_color(gpui_kit::transparent_black()).focus_visible(move |s| s.border_color(ring))
         .text_color(p.text_tertiary).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD)
-        .child(title.to_uppercase())
+        .hover(move |s| s.bg(hover).text_color(text))
+        .child(Icon::new(if expanded { L::ChevronDown } else { L::ChevronRight }).size(px(16.)).flex_shrink_0())
+        .child(div().flex_1().min_w_0().truncate().child(title.to_uppercase()))
+        .on_click(move |_, _, cx| crate::settings::update(cx, |s| s.toggle_sidebar_section(key)));
+    // The pin action is a sibling of the toggle so adding a folder never folds the section.
+    (h_flex().w_full().h(px(32.)).mt(px(11.)).flex_shrink_0().child(toggle), expanded)
 }
 
 impl Workspace {
@@ -71,11 +81,17 @@ impl Workspace {
         let v = self.active_tab().read(cx);
         let cur = v.location().clone();
         let recent = v.studio_recent();
-        let pins = self.places.read(cx).pinned.clone();
-        let places = self.places.read(cx).user_folders.clone();
-        let drives = self.places.read(cx).drives.clone();
+        let settings = cx.global::<Settings>();
+        let (pin_heading, show_pins) = section("pinned", t!("Sabitlenenler"), p, settings);
+        let (drive_heading, show_drives) = section("drives", t!("Sürücüler"), p, settings);
+        let (place_heading, show_places) = section("places", t!("Yerler"), p, settings);
+        let (tag_heading, show_tags) = section("tags", t!("Etiketler"), p, settings);
+        let entries = self.places.read(cx);
+        let pins = if show_pins { entries.pinned.clone() } else { Vec::new() };
+        let places = if show_places { entries.user_folders.clone() } else { Vec::new() };
+        let drives = if show_drives { entries.drives.clone() } else { Vec::new() };
         let favorites = crate::tags::favorites(cx);
-        let tags = cx.global::<crate::tags::Tags>().0.defs.clone();
+        let tags = if show_tags { cx.global::<crate::tags::Tags>().0.defs.clone() } else { Vec::new() };
         let shelf = self.shelf.read(cx).count();
         let here = cur.path().map(Path::to_path_buf);
         let mut rows = v_flex().id("studio-places").flex_1().min_h_0().overflow_y_scroll().px(px(11.)).py(px(10.)).gap(px(1.))
@@ -91,19 +107,30 @@ impl Workspace {
             .child(rail_button("studio-shelf", L::Layers, t!("Raf"), self.shelf_open, p)
                 .when(shelf > 0, |d| d.child(div().bg(p.tile_bg).rounded_md().px_1().text_size(px(11.)).child(shelf.to_string())))
                 .on_click(cx.listener(|ws, _, _, cx| ws.toggle_shelf(cx))))
-            .child(section(t!("Sabitlenenler"), p).id("studio-pinned")
+            .child(pin_heading.id("studio-pinned")
                 .on_drop(cx.listener(|ws, paths: &ExternalPaths, _, cx| ws.pin_dropped(paths, cx)))
                 .on_drop(cx.listener(|ws, b: &bookmarks_bar::BookmarkDrag, _, cx| ws.pin_bookmark(b, cx)))
                 .when_some(here, |d, path| d.child(button("studio-pin", L::Plus, t!("Sabitle"), p)
                     .on_click(cx.listener(move |ws, _, _, cx| ws.set_pinned(path.clone(), true, cx))))));
+        let accent = p.accent;
         for (i, pin) in pins.into_iter().enumerate() {
             let name = places::pin_title(&pin);
-            let target = Location::Path(pin.path);
+            let drag = PinDrag { ix: i, path: pin.path.clone(), title: name.clone().into() };
+            let target = Location::Path(pin.path.clone());
             let active = target == cur;
-            rows = rows.child(self.sidebar_item(("studio-pin-row", i).into(), pin.icon, if active { p.accent } else { p.text_tertiary },
-                name, target, active, true, None, p, cx, &[]));
+            // The index positions the drop line. Resolve both pins by path when the drop lands.
+            rows = rows.child(div().id(("studio-pin-wrap", i)).flex_shrink_0().w_full()
+                .on_drag(drag, |d: &PinDrag, _, _, cx| cx.new(|_| d.clone()))
+                .drag_over::<PinDrag>(move |s, d, _, _| {
+                    if d.ix < i { s.border_b_2().border_color(accent) }
+                    else if d.ix > i { s.border_t_2().border_color(accent) }
+                    else { s }
+                })
+                .on_drop(cx.listener(move |ws, d: &PinDrag, _, cx| ws.move_sidebar_pin(Some(&d.path), Some(&pin.path), cx)))
+                .child(self.sidebar_item(("studio-pin-row", i).into(), pin.icon, if active { accent } else { p.text_tertiary },
+                    name, target, active, true, None, p, cx, &[])));
         }
-        rows = rows.child(section(t!("Sürücüler"), p));
+        rows = rows.child(drive_heading);
         for (i, drive) in drives.into_iter().enumerate() {
             let target = Location::Path(drive.root.clone());
             let used = drive.used_fraction().clamp(0., 1.);
@@ -126,15 +153,17 @@ impl Workspace {
             rows = rows.child(self.sidebar_item(("studio-drive", i).into(), L::HardDrive, p.text_tertiary,
                 places::drive_name(&drive), target.clone(), target == cur, false, meter, p, cx, &[]));
         }
-        rows = rows.child(section(t!("Yerler"), p));
+        rows = rows.child(place_heading);
         for (i, (kind, place)) in places.into_iter().enumerate() {
             let target = Location::Path(place.path);
             rows = rows.child(self.sidebar_item(("studio-place", i).into(), places::known_icon(kind), p.text_tertiary,
                 crate::i18n::td(&place.title).to_string(), target.clone(), target == cur, false, None, p, cx, &[]));
         }
-        rows = rows.child(self.sidebar_item("studio-bin".into(), L::Trash, p.text_tertiary, t!("Geri Dönüşüm Kutusu").into(),
-            Location::RecycleBin, cur == Location::RecycleBin, false, None, p, cx, &[]));
-        rows = rows.child(section(t!("Etiketler"), p));
+        if show_places {
+            rows = rows.child(self.sidebar_item("studio-bin".into(), L::Trash, p.text_tertiary, t!("Geri Dönüşüm Kutusu").into(),
+                Location::RecycleBin, cur == Location::RecycleBin, false, None, p, cx, &[]));
+        }
+        rows = rows.child(tag_heading);
         for tag in tags.into_iter().filter(|t| Some(t.id) != favorites) {
             let id = tag.id;
             rows = rows.child(h_flex().id(("studio-tag", id as usize)).w_full().h(px(34.)).flex_shrink_0().gap(px(16.)).pl(px(17.))
