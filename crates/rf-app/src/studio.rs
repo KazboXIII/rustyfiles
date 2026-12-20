@@ -392,41 +392,68 @@ impl Workspace{
             let watching = self.studio.watching.is_some();
             let sending = self.studio.phone.busy();
             let split = self.tabs[self.active].right.is_some();
-            let tool = |button: Stateful<Div>, help: &'static str| {
-                v_flex().w_full().min_w_0().flex_shrink_0().gap(px(5.))
-                    .child(button.w_full().role(Role::Button).aria_description(help))
-                    .child(hint(help, p).w_full().px(px(3.)).whitespace_normal().line_height(px(16.)))
+            let commands = self.studio.commands;
+            let compact = width < 305.;
+            let inset = if compact { 8. } else { 12. };
+            let (hover, pressed, ring) = (p.hover, p.pressed, p.accent);
+            let tool = |id: &'static str, icon: L, title: SharedString, help: &'static str, toggle: Option<bool>| {
+                let row = h_flex().id(id).tab_index(0).aria_label(title.clone()).aria_description(help)
+                    .w_full().min_w_0().flex_shrink_0().cursor_pointer()
+                    .px(px(inset - 1.)).py(px(if compact { 9. } else { 11. }))
+                    .gap(px(if compact { 9. } else { 12. })).rounded(px(9.))
+                    .border_1().border_color(gpui_kit::transparent_black())
+                    .focus_visible(move |s| s.border_color(ring))
+                    .hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed))
+                    .child(h_flex().justify_center().flex_shrink_0().text_color(p.accent)
+                        .when(!compact, |d| d.size(px(32.)).rounded(px(8.)).bg(crate::theme::wash(p.card_bg, p.accent, 0.1)))
+                        .child(Icon::new(icon).size(px(if compact { 16. } else { 18. }))))
+                    .child(v_flex().flex_1().min_w_0().gap(px(3.))
+                        .child(div().text_size(px(13.5)).line_height(px(18.)).font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text).child(title))
+                        .child(hint(help, p).w_full().whitespace_normal().line_height(px(16.))));
+                if let Some(on) = toggle {
+                    row.role(Role::Switch).aria_toggled(if on { Toggled::True } else { Toggled::False })
+                        .child(h_flex().w(px(30.)).h(px(17.)).px(px(2.)).flex_shrink_0().rounded_full()
+                            .border_1().border_color(if on { p.accent } else { p.text_tertiary })
+                            .when(on, |d| d.justify_end().bg(p.accent))
+                            .child(div().size(px(11.)).rounded_full().bg(if on { p.card_bg } else { p.text_secondary })))
+                } else {
+                    row.role(Role::Button)
+                        .child(Icon::new(L::ChevronRight).size(px(14.)).text_color(p.text_tertiary))
+                }
             };
-            box_ = box_.gap(px(14.))
-                .child(tool(chip("studio-projects", t!("Projeler"), false, p)
-                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(1, cx))),
-                    t!("Sekmelerinizi ve filtrelerinizi kaydedin. Geri yüklemek için kayıtlı projeye tıklayın.")))
-                .child(tool(chip("studio-stacks", t!("Sürümler"), stacked, p)
+            let divider = || div().mx(px(inset)).my(px(8.)).h(px(1.)).flex_shrink_0().bg(p.divider);
+            box_ = box_.gap(px(2.)).px(px(pad - inset))
+                .child(tool("studio-projects", L::FolderOpen, t!("Projeler").into(), t!("Sekmeleri ve filtreleri kaydedin veya yeniden açın."), None)
+                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(1, cx))))
+                .child(tool("studio-stacks", L::Layers, t!("Sürümler").into(),
+                    if stacked { t!("Tüm sürümleri ayrı ayrı gösterin.") }
+                    else { t!("Logo_v1 ve Logo_v2 gibi dosyaları gruplayın.") }, Some(stacked))
                     .on_click(cx.listener(move |ws, _, _, cx| {
                         ws.with_tab(cx, |v, cx| v.group_revisions(!stacked, cx));
-                        ws.studio.panel = if stacked { 0 } else { 4 };
-                        cx.notify();
-                    })),
-                    if stacked { t!("Yalnızca en yüksek sürüm görünüyor. Tümünü göstermek için tıklayın.") }
-                    else { t!("Logo_v01.psd ve Logo_v02.psd gibi dosyaları gruplayın. Görmek istediğiniz sürümü seçin.") }))
-                .child(tool(chip("studio-watch", if watching { format!("● {}  {}", t!("Renderlar"), self.studio.total) } else { t!("Renderlar").to_string() }, watching, p)
-                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(2, cx))),
-                    if watching { t!("Son renderları açın. Dosyayı bulmak için adına tıklayın veya İzlemeyi durdur’u seçin.") }
-                    else { t!("Yeni ve güncellenen renderları takip etmek için çıktı klasörünü açıp Bu klasörü izle’yi seçin.") }))
-                .child(tool(chip("studio-phone", if sending { t!("Telefona gönderiliyor…") } else { t!("Telefona gönder") }, false, p)
-                    .on_click(cx.listener(|ws, _, _, cx| ws.show_phone(cx))),
-                    if sending { t!("Aktarımın ilerlemesini görmek veya aktarımı iptal etmek için tıklayın.") }
-                    else { t!("Dosyaları seçin ve aynı ağdaki telefonda LocalSend’i açın. Telefonu seçip Dosyaları gönder’e tıklayın.") }))
-                .child(tool(chip("studio-k3", t!("K3 taslağı"), false, p)
-                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(3, cx))),
-                    t!("Dosyaları ve bir temsilciyi seçin. K3, yerel dosya yollarıyla bir inceleme taslağı açar.")))
-                .child(tool(chip("studio-commands", t!("Dosya komutları"), self.studio.commands, p)
-                    .on_click(cx.listener(|ws, _, _, cx| { ws.studio.commands = !ws.studio.commands; ws.studio.panel = 0; cx.notify(); })),
-                    t!("Dosyaları kopyalamak, yeniden adlandırmak ve silmek için araç çubuğunu gösterin veya gizleyin.")))
-                .child(tool(chip("studio-tab-actions", t!("Sekme eylemleri"), false, p)
-                    .on_click(cx.listener(|ws, _, w, cx| ws.tab_actions_menu(w, cx))),
-                    if split { t!("Bölmeleri düzenle’yi seçerek klasörleri yan yana veya üst üste gösterin.") }
-                    else { t!("Yeni bir pencere açın veya iki klasörü yan yana görmek için Bölmeyi ayır’ı seçin.") }));
+                        if !stacked { ws.studio_panel(4, cx); } else { cx.notify(); }
+                    })))
+                .child(tool("studio-watch", L::Video,
+                    if watching { format!("{}  ·  {}", t!("Renderlar"), self.studio.total).into() } else { t!("Renderlar").into() },
+                    if watching { t!("Son renderları bulun veya izlemeyi durdurun.") }
+                    else { t!("Yeni renderlar için çıktı klasörünü izleyin.") }, None)
+                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(2, cx))))
+                .child(divider())
+                .child(tool("studio-phone", L::Send, if sending { t!("Telefona gönderiliyor…") } else { t!("Telefona gönder") }.into(),
+                    if sending { t!("Aktarımı izleyin veya iptal edin.") }
+                    else { t!("Dosyaları seçip LocalSend’de telefonunuzu seçin.") }, None)
+                    .on_click(cx.listener(|ws, _, _, cx| ws.show_phone(cx))))
+                .child(tool("studio-k3", L::MessageSquare, t!("K3 taslağı").into(), t!("İnceleme taslağı için dosya ve temsilci seçin."), None)
+                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(3, cx))))
+                .child(divider())
+                .child(tool("studio-commands", L::Wrench, t!("Dosya komutları").into(),
+                    if commands { t!("Kopyala, yeniden adlandır ve sil araçlarını gizleyin.") }
+                    else { t!("Kopyala, yeniden adlandır ve sil araçlarını gösterin.") }, Some(commands))
+                    .on_click(cx.listener(|ws, _, _, cx| { ws.studio.commands = !ws.studio.commands; cx.notify(); })))
+                .child(tool("studio-tab-actions", L::Columns2, t!("Sekme eylemleri").into(),
+                    if split { t!("Bölmeleri yan yana veya alt alta düzenleyin.") }
+                    else { t!("Görünümü bölün veya yeni pencere açın.") }, None)
+                    .on_click(cx.listener(|ws, _, w, cx| ws.tab_actions_menu(w, cx))));
         } else if panel==1{
             box_=box_.child(chip("save-studio",t!("Çalışma alanını kaydet"),true,p).on_click(cx.listener(|ws,_,w,cx|ws.save_studio(w,cx))))
                 .child(hint(t!("Sekmeler, bölmeler, filtreler ve seçimler"),p));
@@ -493,9 +520,15 @@ impl Workspace{
         v_flex().w(px(width)).h_full().flex_shrink_0().bg(p.card_bg)
             .border_l_1().border_color(p.divider)
             .child(h_flex().h(px(57.)).flex_shrink_0().gap_2().px(px(pad))
-                .child(Icon::new(L::PanelRight).size(px(15.)).text_color(p.text_secondary))
-                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(head))
-                .child(h_flex().id("close-studio").justify_center().size(px(25.)).rounded_md().cursor_pointer()
+                .when(panel == 0, |d| d.child(Icon::new(L::PanelRight).size(px(15.)).text_color(p.text_secondary)))
+                .when((1..=5).contains(&panel), |d| d.child(h_flex().id("studio-back").tab_index(0)
+                    .role(Role::Button).aria_label(t!("Stüdyo araçları")).justify_center()
+                    .size(px(25.)).rounded_md().cursor_pointer().hover(|s| s.bg(p.hover))
+                    .child(Icon::new(L::ArrowLeft).size(px(16.)).text_color(p.text_secondary))
+                    .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(6, cx)))))
+                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).when(panel == 6, |d| d.text_size(px(16.))).child(head))
+                .child(h_flex().id("close-studio").role(Role::Button).aria_label(t!("Kapat")).tab_index(0)
+                    .justify_center().size(px(25.)).rounded_md().cursor_pointer()
                     .hover(|s| s.bg(p.hover)).child(Icon::new(L::X).size(px(15.)).text_color(p.text_secondary))
                     .on_click(cx.listener(|ws, _, _, cx| {
                         if ws.studio.panel > 0 { ws.studio.panel = 0; cx.notify(); } else { ws.toggle_preview(cx); }
