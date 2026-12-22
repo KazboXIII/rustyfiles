@@ -85,6 +85,19 @@ mod pin_label_tests {
         assert_eq!(super::pin_title(&pin), "Test");
     }
 
+    #[test]
+    fn studio_pins_use_this_pc_icons_only_for_the_actual_user_folders() {
+        for kind in super::KnownFolder::PINNED_DEFAULTS {
+            let path = Path::new(r"D:\Moved").join(kind.title());
+            let known = [(kind, path.clone())];
+            let pin = super::folder_pin(path.clone(), &known);
+            assert_eq!(pin.path, path);
+            assert_eq!(pin.shell_icon.as_deref(), Some(kind.this_pc_name()));
+            let other = super::folder_pin(Path::new(r"D:\Other").join(kind.title()), &known);
+            assert!(other.shell_icon.is_none());
+        }
+    }
+
     /// The sidebar's user folders section lists them in the alphabetical order of their names, as "This PC" did (accents aside).
     #[test]
     fn user_folders_are_in_the_order_of_their_names() {
@@ -132,8 +145,19 @@ pub struct Pinned {
     pub title: String,
     pub path: PathBuf,
     pub icon: L,
-    /// A shell item ("::{CLSID}") whose picture the Windows look shows instead of the folder's, as Explorer does for cloud folders.
+    /// A shell item ("::{CLSID}") for cloud folders in the Windows look and user folders in Studio.
     pub shell_icon: Option<String>,
+}
+
+fn user_folder_pin(k: KnownFolder, path: PathBuf) -> Pinned {
+    Pinned { title: k.title().to_string(), path, icon: known_icon(k), shell_icon: Some(k.this_pc_name().to_string()) }
+}
+
+fn folder_pin(path: PathBuf, known: &[(KnownFolder, PathBuf)]) -> Pinned {
+    match known.iter().find(|(_, p)| crate::spring_load::same_path(p, &path)) {
+        Some((k, _)) => user_folder_pin(*k, path),
+        None => Pinned { title: rf_core::history::pin_name(&path), path, icon: L::Folder, shell_icon: None },
+    }
 }
 
 #[derive(Clone)]
@@ -963,24 +987,10 @@ impl Places {
             let known = rf_win::known_folders();
             // (SHGetKnownFolderPath: a folder moved to another drive or into a sync folder is found where it is now)
             let user_folders: Vec<(KnownFolder, Pinned)> =
-                known.iter().map(|(k, path)| (*k, Pinned { title: k.title().to_string(), path: path.clone(), icon: known_icon(*k), shell_icon: None })).collect();
+                known.iter().map(|(k, path)| (*k, user_folder_pin(*k, path.clone()))).collect();
             let pinned = match user_pins {
-                None => known
-                    .into_iter()
-                    .map(|(k, path)| Pinned { title: k.title().to_string(), path, icon: known_icon(k), shell_icon: None })
-                    .collect::<Vec<_>>(),
-                Some(paths) => paths
-                    .into_iter()
-                    .map(|path| match known.iter().find(|(_, p)| *p == path) {
-                        Some((k, _)) => Pinned { title: k.title().to_string(), path, icon: known_icon(*k), shell_icon: None },
-                        None => Pinned {
-                            title: rf_core::history::pin_name(&path),
-                            path,
-                            icon: L::Folder,
-                            shell_icon: None,
-                        },
-                    })
-                    .collect(),
+                None => known.into_iter().map(|(k, path)| user_folder_pin(k, path)).collect::<Vec<_>>(),
+                Some(paths) => paths.into_iter().map(|path| folder_pin(path, &known)).collect(),
             };
             // (less the drives the user hides and the ones Explorer hides)
             let drives = rf_win::drives::visible_drives();

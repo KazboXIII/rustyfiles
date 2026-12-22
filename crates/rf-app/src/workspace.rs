@@ -2790,24 +2790,27 @@ impl Workspace {
     /// The preview pane on/off: the saved setting, or only this window when it is a file dialog.
     fn toggle_preview(&mut self, cx: &mut Context<Self>) {
         let v = !self.preview_open;
-        if self.picker.is_some() {
+        if self.studio_active(cx) {
+            if matches!(self.active_tab().read(cx).location(), Location::Home) {
+                self.studio.home_inspector = !self.studio.home_inspector;
+                self.preview_open = true;
+            } else if self.viewport_w < 850. {
+                self.studio.narrow_inspector = !self.studio.narrow_inspector;
+                self.preview_open = true;
+            } else {
+                self.preview_open = v;
+                if self.is_picker() {
+                    crate::settings::update(cx, |s| s.picker_preview_open = v);
+                }
+            }
+            self.studio.panel = 0;
+            cx.notify();
+        } else if self.is_picker() {
             self.preview_open = v;
             crate::settings::update(cx, |s| s.picker_preview_open = v);
             cx.notify();
         } else {
-            if self.studio_active(cx) {
-                if matches!(self.active_tab().read(cx).location(), Location::Home) {
-                    self.studio.home_inspector = !self.studio.home_inspector;
-                    self.preview_open = true;
-                } else if self.viewport_w < 850. {
-                    self.studio.narrow_inspector = !self.studio.narrow_inspector;
-                    self.preview_open = true;
-                } else { self.preview_open = v; }
-                self.studio.panel = 0;
-                cx.notify();
-            } else {
-                crate::settings::update(cx, |s| s.preview_open = v);
-            }
+            crate::settings::update(cx, |s| s.preview_open = v);
         }
     }
 
@@ -5808,7 +5811,7 @@ impl Workspace {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if !studio {
                                         this.tab_actions_menu(window, cx);
-                                    } else if main_sidebar_visible(true, false, this.viewport_w, this.studio_rail_width(), vtab_w) {
+                                    } else if this.studio_rail_fits(vtab_w) {
                                         crate::settings::update(cx, |s| s.sidebar_open = true);
                                     } else {
                                         this.studio.floating_rail = true;
@@ -8380,6 +8383,12 @@ impl Workspace {
                     })
                 }
             }
+        } else if studio && tint.is_none() && shell_icon.is_some() {
+            // Studio uses the User folders artwork even for redirected folders. An explicit pin icon still wins.
+            self.images.update(cx, |images, cx| {
+                target.path().filter(|_| pin_indicator).and_then(|path| images.custom_folder_icon_ui(path, 16, cx))
+                    .or_else(|| shell_icon.and_then(|name| images.shell_icon_ui(name, 16, cx)))
+            })
         } else if tint.is_none() && themed.is_none() && theme_names == crate::icon_theme::FOLDER_NAMES {
             let icon_px = if rail { 18 } else { 16 };
             target.path().and_then(|path| {
@@ -11273,7 +11282,9 @@ impl Render for Workspace {
         // Adaptive layout (as Files does): a narrow window gives the list its room first by
         // hiding the preview, then the sidebar. The settings themselves are not changed.
         let side_w = if studio_on { self.studio_rail_width() } else if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
-        let show_sidebar = main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
+        let show_sidebar = if studio_on { self.sidebar_open && self.studio_rail_fits(vtab_w) } else {
+            main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w)
+        };
         // (at the right this is the old rule, `viewport_w >= preview_w + LIST_MIN + sidebar`; at the bottom the height decides)
         let preview_bottom = self.preview_at_bottom(cx);
         let side_used = if show_sidebar { side_w } else { 0. };
@@ -11297,7 +11308,7 @@ impl Render for Workspace {
         let studio_rail = (show_sidebar && studio_on).then(|| self.studio_rail(&p, cx));
         // At snap widths a docked rail would crowd out the file list. Let
         // the same button open it temporarily without changing preferences.
-        if !studio_on || main_sidebar_visible(true, false, self.viewport_w, side_w, vtab_w) {
+        if !studio_on || self.studio_rail_fits(vtab_w) {
             self.studio.floating_rail = false;
         }
         let floating_rail = self.studio.floating_rail.then(|| {
@@ -11408,7 +11419,7 @@ impl Render for Workspace {
             .then(|| crate::transfer_view::cards(&self.ops, &p, if show_statusbar { 44.0 } else { 12.0 }, cx))
             .flatten();
         let status = self.render_statusbar(&p, strip_bar_w, cx);
-        let studio_footer = studio_on.then(|| self.studio_footer(&p, cx));
+        let studio_footer = (studio_on && !self.is_picker()).then(|| self.studio_footer(&p, cx));
         let picker_footer = self.picker.clone().map(|pk| crate::picker::footer(self, &pk, &p, window, cx));
         let star_strip = (self.picker.is_none() && crate::installer::star_due(cx.global::<crate::settings::Settings>())).then(|| {
             let action = |id: &'static str, label: &'static str, star: bool| {

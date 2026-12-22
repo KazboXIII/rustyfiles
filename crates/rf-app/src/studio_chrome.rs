@@ -39,17 +39,40 @@ fn section(key: &'static str, title: &'static str, p: &Palette, settings: &Setti
     (h_flex().w_full().h(px(32.)).mt(px(11.)).flex_shrink_0().child(toggle), expanded)
 }
 
+// The filename, type chooser and dialog actions share the space beside the rail.
+// Float it when docking would push Open or Cancel outside the dialog.
+fn rail_fits(width: f32, rail: f32, tabs: f32, picker: bool) -> bool {
+    main_sidebar_visible(true, false, width, rail, tabs) && (!picker || width - rail - tabs >= 600.)
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::{main_sidebar_visible, rail_fits};
+
+    #[test]
+    fn picker_rail_leaves_room_for_dialog_actions() {
+        assert!(!rail_fits(640., 188., 0., true));
+        assert!(rail_fits(788., 188., 0., true));
+        assert!(rail_fits(1100., 188., 0., true));
+        assert_eq!(rail_fits(640., 188., 0., false), main_sidebar_visible(true, false, 640., 188., 0.));
+    }
+}
+
 impl Workspace {
     pub(in crate::workspace) fn studio_active(&self, cx: &App) -> bool {
-        self.picker.is_none() && self.compact.is_none() && cx.global::<Settings>().studio_view
+        self.compact.is_none() && cx.global::<Settings>().studio_view
+    }
+
+    pub(in crate::workspace) fn studio_rail_fits(&self, tabs: f32) -> bool {
+        rail_fits(self.viewport_w, self.studio_rail_width(), tabs, self.is_picker())
     }
 
     pub(in crate::workspace) fn studio_rail_width(&self) -> f32 { (self.viewport_w * 0.158).clamp(188., 244.).round() }
 
     pub(in crate::workspace) fn studio_left(&self, cx: &App) -> f32 {
         let s = cx.global::<Settings>();
-        let tabs = if s.vertical_tabs { vertical_tabs_layout(s.vertical_tabs_width, s.vertical_tabs_collapsed, self.viewport_w).0 } else { 0. };
-        if self.studio_active(cx) && main_sidebar_visible(self.sidebar_open, false, self.viewport_w, self.studio_rail_width(), tabs) {
+        let tabs = if s.vertical_tabs && !self.is_picker() { vertical_tabs_layout(s.vertical_tabs_width, s.vertical_tabs_collapsed, self.viewport_w).0 } else { 0. };
+        if self.studio_active(cx) && self.sidebar_open && self.studio_rail_fits(tabs) {
             self.studio_rail_width()
         } else { 0. }
     }
@@ -127,8 +150,8 @@ impl Workspace {
                     else { s }
                 })
                 .on_drop(cx.listener(move |ws, d: &PinDrag, _, cx| ws.move_sidebar_pin(Some(&d.path), Some(&pin.path), cx)))
-                .child(self.sidebar_item(("studio-pin-row", i).into(), pin.icon, if active { accent } else { p.text_tertiary },
-                    name, target, active, true, None, p, cx, &[])));
+                .child(self.sidebar_item_with_shell_icon(("studio-pin-row", i).into(), pin.icon, if active { accent } else { p.text_tertiary },
+                    name, target, active, true, None, p, cx, &[], pin.shell_icon.as_deref())));
         }
         rows = rows.child(drive_heading);
         for (i, drive) in drives.into_iter().enumerate() {
@@ -156,8 +179,8 @@ impl Workspace {
         rows = rows.child(place_heading);
         for (i, (kind, place)) in places.into_iter().enumerate() {
             let target = Location::Path(place.path);
-            rows = rows.child(self.sidebar_item(("studio-place", i).into(), places::known_icon(kind), p.text_tertiary,
-                crate::i18n::td(&place.title).to_string(), target.clone(), target == cur, false, None, p, cx, &[]));
+            rows = rows.child(self.sidebar_item_with_shell_icon(("studio-place", i).into(), places::known_icon(kind), p.text_tertiary,
+                crate::i18n::td(&place.title).to_string(), target.clone(), target == cur, false, None, p, cx, &[], place.shell_icon.as_deref()));
         }
         if show_places {
             rows = rows.child(self.sidebar_item("studio-bin".into(), L::Trash, p.text_tertiary, t!("Geri Dönüşüm Kutusu").into(),
@@ -215,9 +238,9 @@ impl Workspace {
                 .child(Icon::new(L::Search).size(px(15.))).child(div().flex_1().truncate().child(t!("Tüm dosyalarda ara")))
                 .child(div().px_1().bg(p.tile_bg).rounded_sm().text_size(px(10.)).child("Ctrl F"))
                 .on_click(cx.listener(|ws, _, w, cx| { ws.enter_search(w, cx); ws.search_everywhere = true; }))))
-            .child(button("studio-split", L::Columns2, t!("Böl"), p)
+            .when(!self.is_picker(), |d| d.child(button("studio-split", L::Columns2, t!("Böl"), p)
                 .when(self.tabs[self.active].right.is_some(), |d| d.bg(p.selection).text_color(p.accent))
-                .on_click(cx.listener(|ws, _, w, cx| ws.toggle_dual_pane(w, cx))))
+                .on_click(cx.listener(|ws, _, w, cx| ws.toggle_dual_pane(w, cx)))))
             .child(button("studio-details", L::PanelRight, t!("İncele"), p)
                 .when(self.studio_inspector_visible(cx), |d| d.bg(p.selection).text_color(p.accent))
                 .on_click(cx.listener(|ws, _, _, cx| {

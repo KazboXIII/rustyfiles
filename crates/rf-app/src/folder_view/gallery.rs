@@ -25,7 +25,7 @@ fn badge(tag: Option<Hsla>) -> Div {
 }
 
 impl FolderView {
-    pub(super) fn in_studio(&self) -> bool { !self.picking && crate::settings::studio_enabled() }
+    pub(super) fn in_studio(&self) -> bool { crate::settings::studio_enabled() }
 
     pub(super) fn gallery(&self) -> bool {
         self.in_studio() && self.view_mode == ViewMode::Grid && self.grid_style == GridStyle::Tiles && self.rows.is_empty()

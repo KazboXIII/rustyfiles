@@ -477,7 +477,7 @@ impl FolderView {
         let has_files = !self.selected_is_single_dir() || items.len() > 1;
         let target_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
         let prefs = cx.global::<crate::settings::Settings>();
-        let studio = prefs.studio_view && !self.is_picking();
+        let studio = prefs.studio_view;
         let (mp, show_flatten, explorer_theme) = (prefs.menu.clone(), prefs.show_flatten, !studio && prefs.windows_file_explorer_theme);
         let mut v: Vec<Item> = Vec::new();
         let (mut organize, mut share, mut tools) = (Vec::new(), Vec::new(), Vec::new());
@@ -1119,7 +1119,7 @@ impl FolderView {
                 v.push(Item::sub("Git", icon(L::GitBranch), git_items));
             }
         }
-        if crate::settings::studio_enabled() && !self.is_picking() {
+        if crate::settings::studio_enabled() {
             let tools = v.split_off(tools_from);
             push_group(&mut v, t!("Klasör araçları"), L::Wrench, tools);
         }
@@ -1644,7 +1644,7 @@ impl FolderView {
                 crate::fluent_menu::without_stray_separators(keyed.into_iter().filter(|(k, _)| k.is_empty() || !left_out(k)).map(|(_, it)| it).collect())
             }
             BarMenu::Sort => {
-                let studio = crate::settings::studio_enabled() && !self.is_picking();
+                let studio = crate::settings::studio_enabled();
                 let keys = sort_items(&me, self.sort, self.sort_offers(cx), self.property_sort_items(&me, cx));
                 let mut v = if studio { keys } else { vec![Item::sub(t!("Sırala"), icon(L::ArrowUpDown), keys)] };
                 if studio { v.push(Item::Separator); }
