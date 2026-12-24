@@ -338,13 +338,17 @@ impl Workspace{
     fn studio_show(&mut self,path:PathBuf,window:&mut Window,cx:&mut Context<Self>){
         if let Some(dir)=path.parent(){
             let name=title(&path);
-            if self.active_tab().read(cx).location().path()==Some(dir){
+            if self.active_tab().read(cx).location().path().is_some_and(|p| same_folder_path(p, dir)){
                 self.with_tab(cx,|v,cx|{
                     v.group_revisions(false,cx);
                     v.select_now(name,cx);
                 });
             }else{
-                self.open_tab_selecting(Location::Path(dir.to_path_buf()),Some(name),window,cx);
+                self.open_tab_selecting(Location::Path(dir.to_path_buf()),Some(name.clone()),window,cx);
+                self.with_tab(cx,|v,cx|{
+                    v.group_revisions(false,cx);
+                    v.select_now(name,cx);
+                });
             }
             self.studio.panel=0;
             self.preview_open=true;

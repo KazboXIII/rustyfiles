@@ -526,9 +526,8 @@ impl FolderView {
                     let Some(target) = target.filter(|t| !t.as_os_str().is_empty()) else { return };
                     let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { return };
                     let (parent, name) = (parent.to_path_buf(), name.to_string_lossy().into_owned());
-                    let _ = this.update(cx, |v, cx| {
-                        v.set_reselect(name);
-                        v.navigate(Location::Path(parent), cx);
+                    let _ = this.update(cx, |_, cx| {
+                        cx.emit(FolderEvent::OpenFolderSelecting(Location::Path(parent), name));
                     });
                 })
                 .detach();

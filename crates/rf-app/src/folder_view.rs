@@ -857,6 +857,12 @@ struct Marquee {
 }
 
 pub enum FolderEvent {
+    /// Ordinary folder open from this view: switch to an existing tab showing `loc` if open in this window,
+    /// otherwise navigate this view (or open in a new tab when `new_tab` is set).
+    OpenFolder { loc: Location, new_tab: bool },
+    /// Ordinary folder reveal ("Open file location" / "Show in folder"): switch to an existing tab showing `loc`
+    /// and select the item, or navigate this view and select it once loaded.
+    OpenFolderSelecting(Location, String),
     OpenInNewTab(Location),
     /// A new tab for the folder, with the item of that name selected once it is listed ("Open file location" with Ctrl).
     OpenInNewTabSelecting(Location, String),
@@ -4485,22 +4491,7 @@ impl FolderView {
                 base.set_offset(o);
             }
         }
-        if let Some(file) = self.open_after_load.take() {
-            let name = file.file_name().map(|n| n.to_string_lossy().into_owned());
-            if self.location().path() == file.parent() && let Some(name) = name {
-                match self.visible.iter().position(|&i| *self.entries[i as usize].name == *name) {
-                    Some(vi) => {
-                        self.select_only(vi);
-                        let line = self.scroll_line(vi);
-                        self.scroll.scroll_to_item(line, ScrollStrategy::Center);
-                        let ei = self.visible[vi];
-                        self.open_entry(ei, cx);
-                    }
-                    // not listed (a hidden file with hidden files off): it is still the file that was typed
-                    None => open_in_background(file, cx),
-                }
-            }
-        }
+        self.run_open_after_load(cx);
         // in the columns layout a folder is entered on its first item, as in yazi (issue 51: "When entering a folder, you first have
         // to press down on the arrow keys to focus on the top entry"): Right goes on into it at once.
         // Skipped when the folder was activated by clicking its empty space (issue 857).
@@ -7505,14 +7496,16 @@ impl FolderView {
         if pick.is_dir {
             self.clear_reselect();
             self.col_carry = None;
-            self.navigate(Location::Path(pick.target), cx);
+            cx.emit(FolderEvent::OpenFolder { loc: Location::Path(pick.target), new_tab: false });
         } else if !is_lnk(&pick.target) {
             // The first click made this column current. Photos needs its order just as in the main list (issue 2098).
             open_in_background_sorted(pick.target, self.sort.key, self.sort.dir == SortDir::Asc, cx);
         } else {
             // (a shortcut to a folder opens that folder here, as in the list: a user on Discord, 2026-11-20)
             let view = cx.entity();
-            open_file_or_link(pick.target, cx, move |dir, cx| view.update(cx, |v, cx| v.navigate(Location::Path(dir), cx)));
+            open_file_or_link(pick.target, cx, move |dir, cx| {
+                view.update(cx, |_, cx| cx.emit(FolderEvent::OpenFolder { loc: Location::Path(dir), new_tab: false }))
+            });
         }
         true
     }
@@ -7524,7 +7517,7 @@ impl FolderView {
         } else if hand_cursor(cx.global::<crate::settings::Settings>().single_click, is_dir) {
             // Settings → "Open items with a single click": a folder opens, as it does in the list
             self.col_pick = None;
-            self.navigate(Location::Path(dir.join(name)), cx);
+            cx.emit(FolderEvent::OpenFolder { loc: Location::Path(dir.join(name)), new_tab: false });
         } else {
             self.pick_in_column(dir, name, is_dir, cx);
         }
@@ -8567,10 +8560,7 @@ impl FolderView {
         let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { return };
         let (name, loc) = (name.to_string_lossy().into_owned(), Location::Path(parent.to_path_buf()));
         match location_way(key_held(VK_CONTROL), key_held(VK_SHIFT)) {
-            LocationWay::Here => {
-                self.set_reselect(name);
-                self.navigate(loc, cx);
-            }
+            LocationWay::Here => cx.emit(FolderEvent::OpenFolderSelecting(loc, name)),
             LocationWay::NewTab => cx.emit(FolderEvent::OpenInNewTabSelecting(loc, name)),
             // (a window of its own with the file selected: what a second launch with Explorer's `/select,` gives)
             LocationWay::NewWindow => crate::dock::actions::run_rustyfiles(crate::dock::actions::show_in_folder_args(target)),
@@ -9022,11 +9012,7 @@ impl FolderView {
             }
             return true;
         };
-        if cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
-            cx.emit(FolderEvent::OpenInNewTab(loc));
-        } else {
-            self.navigate(loc, cx);
-        }
+        cx.emit(FolderEvent::OpenFolder { loc, new_tab: cx.global::<crate::settings::Settings>().open_folders_in_new_tab });
         true
     }
 
@@ -9048,9 +9034,36 @@ impl FolderView {
     }
 
     /// The address field was given the path of a FILE (`workspace/address_cmd.rs`): the caller has navigated to its folder; once
-    /// that is listed the file is selected and opened as a double-click would (`apply_reselect`).
-    pub(crate) fn open_file_after_load(&mut self, file: PathBuf, _cx: &mut Context<Self>) {
+    /// that is listed (or right away if an existing tab already shows it) the file is selected and opened as a double-click would.
+    pub(crate) fn open_file_after_load(&mut self, file: PathBuf, cx: &mut Context<Self>) {
         self.open_after_load = Some(file);
+        if !self.loading {
+            self.run_open_after_load(cx);
+            cx.notify();
+        }
+    }
+
+    fn run_open_after_load(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.open_after_load.take() else { return };
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned());
+        if self.location().path().zip(file.parent()).is_some_and(|(a, b)| crate::workspace::same_folder_path(a, b))
+            && let Some(name) = name
+        {
+            // A filtered or case-sensitive folder may contain two files differing only by case.
+            // Fall back to the exact typed path if its name isn't visible.
+            let found = self.visible.iter().position(|&i| *self.entries[i as usize].name == *name);
+            match found {
+                Some(vi) => {
+                    self.select_only(vi);
+                    let line = self.scroll_line(vi);
+                    self.scroll.scroll_to_item(line, ScrollStrategy::Center);
+                    let ei = self.visible[vi];
+                    self.open_entry(ei, cx);
+                }
+                // not listed (a hidden file with hidden files off): it is still the file that was typed
+                None => open_in_background(file, cx),
+            }
+        }
     }
 
     fn open_entry(&mut self, ei: u32, cx: &mut Context<Self>) {
@@ -9106,21 +9119,19 @@ impl FolderView {
         } else if browse && archive_to == crate::settings::ArchiveOpen::OtherPane {
             cx.emit(FolderEvent::OpenArchiveInOtherPane(Location::Path(path)));
         } else if e.is_dir() || browse {
-            if cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
-                cx.emit(FolderEvent::OpenInNewTab(Location::Path(path)));
-            } else {
-                self.navigate(Location::Path(path), cx);
-            }
+            cx.emit(FolderEvent::OpenFolder {
+                loc: Location::Path(path),
+                new_tab: cx.global::<crate::settings::Settings>().open_folders_in_new_tab,
+            });
         } else if !self.picking && is_library_file(&path) {
             // A `.library-ms` file listed in a folder (the Libraries folder under AppData opened by hand) opens as the library, here
             // (issue 3280: it went to the shell, which opens Windows' own window, and with the sidebar's libraries off nothing here did).
             let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let at = Location::Library { file: path, name };
-            if cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
-                cx.emit(FolderEvent::OpenInNewTab(at));
-            } else {
-                self.navigate(at, cx);
-            }
+            cx.emit(FolderEvent::OpenFolder {
+                loc: at,
+                new_tab: cx.global::<crate::settings::Settings>().open_folders_in_new_tab,
+            });
         } else if self.picking && is_lnk(&path) {
             // a shortcut to a folder opens the folder in the dialog, one to a file is picked as before (issue 1298)
             self.open_shortcut(path, cx);
@@ -9144,10 +9155,10 @@ impl FolderView {
             let link = path.clone();
             let folder = cx.background_executor().spawn(async move { shortcut_folder(&link) }).await;
             let _ = this.update(cx, |this, cx| match folder {
-                Some(dir) if cx.global::<crate::settings::Settings>().open_folders_in_new_tab && !this.picking => {
-                    cx.emit(FolderEvent::OpenInNewTab(Location::Path(dir)))
-                }
-                Some(dir) => this.navigate(Location::Path(dir), cx),
+                Some(dir) => cx.emit(FolderEvent::OpenFolder {
+                    loc: Location::Path(dir),
+                    new_tab: cx.global::<crate::settings::Settings>().open_folders_in_new_tab && !this.picking,
+                }),
                 None if this.picking => cx.emit(FolderEvent::Picked(vec![path])),
                 None => open_in_background(path, cx),
             });
@@ -9159,7 +9170,7 @@ impl FolderView {
         // Home's recent item, from rustyfiles' menu on it
         if let Some(path) = self.home_target() {
             if path.is_dir() {
-                self.navigate(Location::Path(path), cx);
+                cx.emit(FolderEvent::OpenFolder { loc: Location::Path(path), new_tab: false });
             } else {
                 open_in_background(path, cx);
             }
@@ -10953,7 +10964,7 @@ impl FolderView {
             cx.notify();
             return;
         }
-        self.navigate(Location::Path(path), cx);
+        cx.emit(FolderEvent::OpenFolder { loc: Location::Path(path), new_tab: false });
     }
 
     /// An arrow key on Home (issue 2072): Home draws its own tiles, not the folder's rows, so `move_cursor` had nothing to walk and
@@ -11013,7 +11024,7 @@ impl FolderView {
         let Some(path) = self.home_selected.clone() else { return false };
         let Some(&(_, is_dir)) = self.home_groups.iter().flat_map(|g| &g.items).find(|(p, _)| *p == path) else { return false };
         if is_dir {
-            self.navigate(Location::Path(path), cx);
+            cx.emit(FolderEvent::OpenFolder { loc: Location::Path(path), new_tab: false });
         } else if self.picking {
             cx.emit(FolderEvent::Picked(vec![path]));
         } else {
@@ -11536,7 +11547,7 @@ impl FolderView {
                             .child(home_icon(pack_icon(cx, &["multimedia-player", "drive-removable-media"], 28.), L::Usb, 28., Some(p.text_secondary)))
                             .child(div().flex_1().min_w_0().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(d.name)),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(loc.clone(), cx))),
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(FolderEvent::OpenFolder { loc: loc.clone(), new_tab: false }))),
             );
         }
 
@@ -11824,15 +11835,17 @@ impl FolderView {
                             return;
                         }
                         if is_dir {
-                            this.navigate(Location::Path(target.clone()), cx);
+                            cx.emit(FolderEvent::OpenFolder { loc: Location::Path(target.clone()), new_tab: false });
                         } else if this.picking {
                             // the Open dialog (on Home, recent files could not be selected, they opened at once): a click shows the file selected in its folder, as a click in the list selects it; a double
                             // click picks it, as in the list
                             if ev.click_count() >= 2 {
                                 cx.emit(FolderEvent::Picked(vec![target.clone()]));
                             } else if let (Some(dir), Some(name)) = (target.parent(), target.file_name()) {
-                                this.set_reselect(name.to_string_lossy().into_owned());
-                                this.navigate(Location::Path(dir.to_path_buf()), cx);
+                                cx.emit(FolderEvent::OpenFolderSelecting(
+                                    Location::Path(dir.to_path_buf()),
+                                    name.to_string_lossy().into_owned(),
+                                ));
                             }
                         } else {
                             open_in_background(target.clone(), cx);
@@ -13327,8 +13340,10 @@ impl Render for FolderView {
                         cx.subscribe_in(&dv, window, |this, _, ev: &crate::disk_usage::DiskEvent, window, cx| match ev {
                             crate::disk_usage::DiskEvent::ShowInFolder(path) => {
                                 if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-                                    this.set_reselect(name.to_string_lossy().into_owned());
-                                    this.navigate(Location::Path(parent.to_path_buf()), cx);
+                                    cx.emit(FolderEvent::OpenFolderSelecting(
+                                        Location::Path(parent.to_path_buf()),
+                                        name.to_string_lossy().into_owned(),
+                                    ));
                                 }
                             }
                             // (this tab stays on the analysis: the workspace opens the folder in a tab of its own)

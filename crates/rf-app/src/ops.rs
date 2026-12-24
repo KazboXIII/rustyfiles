@@ -1652,8 +1652,10 @@ impl FolderView {
                 MenuOutcome::Custom(MENU_OPEN_LOCATION) => {
                     if let Some(p) = tag_items.first() {
                         if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
-                            v.set_reselect(name.to_string_lossy().into_owned());
-                            v.navigate(rf_core::Location::Path(parent.to_path_buf()), cx);
+                            cx.emit(crate::folder_view::FolderEvent::OpenFolderSelecting(
+                                rf_core::Location::Path(parent.to_path_buf()),
+                                name.to_string_lossy().into_owned(),
+                            ));
                         }
                     }
                 }

@@ -228,8 +228,15 @@ impl Workspace {
             Outcome::Go(p) => go(self, Location::Path(p), window, cx),
             Outcome::File(file) => {
                 let Some(dir) = file.parent().map(Path::to_path_buf) else { return go(self, Location::Path(file), window, cx) };
-                go(self, Location::Path(dir), window, cx);
-                tab.update(cx, |v, cx| v.open_file_after_load(file, cx));
+                if self.tabs.get(self.active).is_some_and(|t| t.view() == &tab) {
+                    self.navigate(Location::Path(dir), window, cx);
+                    self.active_tab().clone().update(cx, |v, cx| v.open_file_after_load(file, cx));
+                } else {
+                    tab.update(cx, |v, cx| {
+                        v.navigate(Location::Path(dir), cx);
+                        v.open_file_after_load(file, cx);
+                    });
+                }
             }
             Outcome::Neither => go(self, typed, window, cx),
             Outcome::Started => {}

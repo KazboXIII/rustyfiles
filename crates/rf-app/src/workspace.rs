@@ -503,7 +503,7 @@ fn show_tab_drag_popup(
                                         let pinned_cnt = ws.tabs.iter().take_while(|t| t.pinned).count();
                                         let scroll_x = f32::from(ws.tab_scroll.offset().x);
                                         let want_slot = tab_snap_slot_from_widths(ws.studio_tab_x(rel_x, cx), &ws.tab_widths, None, pinned_cnt, scroll_x);
-                                        ws.open_tab(loc_clone, w, cx);
+                                        ws.open_tab_with(loc_clone, TabReuse::SingletonsOnly, w, cx);
                                         // Snap in at full size: the new-tab grow-from-28px animation looks choppy while dragging across slots.
                                         ws.tab_anim = None;
                                         let added = ws.tabs.len() > before;
@@ -2131,15 +2131,198 @@ fn one_tab_per_window(loc: &Location) -> bool {
     matches!(loc, Location::Settings | Location::RecycleBin | Location::Downloads)
 }
 
-/// Whether two places are the same one for a tab that is there already: equal, or This PC and Home when `this_pc_opens_home` turns
-/// This PC into Home.
+/// Normalizes a path into a comparison key without filesystem I/O: cleans separators, `.`/`..`,
+/// drive-letter casing, trailing slashes, and Windows verbatim prefixes (`\\?\C:\...`, `\\?\UNC\...`),
+/// while preserving case sensitivity inside WSL distros and remote URL paths.
+fn folder_path_key(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Some((scheme, rest)) = raw.split_once("://") && scheme.len() > 1 {
+        let rest = rest.replace('\\', "/");
+        let (auth, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest.as_str(), ""),
+        };
+        let auth = match auth.rfind('@') {
+            Some(at) => format!("{}{}", &auth[..=at], auth[at + 1..].to_ascii_lowercase()),
+            None => auth.to_ascii_lowercase(),
+        };
+        let path = path.trim_end_matches('/');
+        return format!("{}://{auth}{path}", scheme.to_ascii_lowercase());
+    }
+    if raw.starts_with("::") || raw.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("shell:")) {
+        return raw.trim_end_matches(['\\', '/']).to_lowercase();
+    }
+    #[cfg(windows)]
+    {
+        // Strip Windows verbatim prefixes for drive and UNC paths so `\\?\C:\Users` matches `C:\Users`
+        // and `\\?\UNC\server\share` matches `\\server\share`, while keeping volume/device paths distinct.
+        let unprefixed = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            if let Some(unc) = rest.get(..4).filter(|s| s.eq_ignore_ascii_case("UNC\\")).map(|_| &rest[4..]) {
+                Some(PathBuf::from(format!(r"\\{unc}")))
+            } else {
+                let b = rest.as_bytes();
+                let is_drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || matches!(b[2], b'\\' | b'/'));
+                is_drive.then(|| PathBuf::from(rest))
+            }
+        } else {
+            None
+        };
+        let cleaned = match unprefixed.as_deref() {
+            Some(stripped) => rf_core::history::clean_path(stripped),
+            // clean_path leaves URLs alone, so normalize repeated drive separators first.
+            None if raw.as_bytes().get(1..4) == Some(b"://") => rf_core::history::clean_path(Path::new(&raw.replace('/', "\\"))),
+            None => rf_core::history::clean_path(p),
+        };
+        let s = cleaned.to_string_lossy();
+        // Device / volume verbatim paths (`\\?\Volume{...}\...`, `\\.\...`): keep prefix, trim non-root trailing `\`.
+        if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+            let prefix_end = s[4..].find('\\').map_or(s.len(), |i| 4 + i + 1);
+            let trimmed = if s.len() > prefix_end { s.trim_end_matches('\\') } else { s.as_ref() };
+            return trimmed.to_lowercase();
+        }
+        // WSL paths (`\\wsl$\<distro>\...`, `\\wsl.localhost\<distro>\...`): server and distro are case-insensitive,
+        // while the Linux path inside the distro stays case-sensitive.
+        if let Some(body) = s.strip_prefix(r"\\") {
+            if let Some((server, after_server)) = body.split_once('\\')
+                && (server.eq_ignore_ascii_case("wsl$") || server.eq_ignore_ascii_case("wsl.localhost"))
+            {
+                let (distro, rest) = match after_server.split_once('\\') {
+                    Some((d, r)) => (d, Some(r)),
+                    None => (after_server, None),
+                };
+                return match rest {
+                    Some(r) => format!(r"\\{}\{}\{}", server.to_ascii_lowercase(), distro.to_lowercase(), r),
+                    None => format!(r"\\{}\{}", server.to_ascii_lowercase(), distro.to_lowercase()),
+                };
+            }
+        }
+        s.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        rf_core::history::clean_path(p).to_string_lossy().into_owned()
+    }
+}
+
+/// True when `a` and `b` refer to the same directory path without touching the filesystem.
+pub(crate) fn same_folder_path(a: &Path, b: &Path) -> bool {
+    a == b || (a.to_str().is_some() && b.to_str().is_some() && folder_path_key(a) == folder_path_key(b))
+}
+
+/// Whether two places are the same one for a tab that is there already: normalized paths/shell names, or This PC and Home when
+/// `this_pc_opens_home` turns This PC into Home.
 fn same_place(a: &Location, b: &Location, this_pc_opens_home: bool) -> bool {
-    let norm = |l: &Location| if this_pc_opens_home && l.is_this_pc() { Location::Home } else { l.clone() };
-    norm(a) == norm(b)
+    let home = Location::Home;
+    let a = if this_pc_opens_home && a.is_this_pc() { &home } else { a };
+    let b = if this_pc_opens_home && b.is_this_pc() { &home } else { b };
+    match (a, b) {
+        (Location::Path(pa), Location::Path(pb)) => same_folder_path(pa, pb),
+        (Location::Library { file: fa, .. }, Location::Library { file: fb, .. }) => same_folder_path(fa, fb),
+        (Location::Shell { parsing: pa, .. }, Location::Shell { parsing: pb, .. }) => {
+            pa.trim_end_matches('\\').eq_ignore_ascii_case(pb.trim_end_matches('\\'))
+        }
+        (Location::DiskUsage(pa), Location::DiskUsage(pb)) => same_folder_path(pa, pb),
+        (Location::Search { root: ra, query: qa }, Location::Search { root: rb, query: qb }) => {
+            qa == qb && same_folder_path(ra, rb)
+        }
+        (a, b) => a == b,
+    }
+}
+
+/// Whether an ordinary open of `loc` should switch to an existing tab showing that folder in this window.
+fn is_switchable_folder(loc: &Location, this_pc_opens_home: bool) -> bool {
+    match loc {
+        Location::Path(_) | Location::Library { .. } => true,
+        Location::Shell { .. } => !(this_pc_opens_home && loc.is_this_pc()),
+        _ => false,
+    }
 }
 
 fn should_reuse_tab(loc: &Location, reuse_existing_tab: bool) -> bool {
     one_tab_per_window(loc) || (!matches!(loc, Location::Home) && reuse_existing_tab)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabReuse {
+    /// Only one-tab-per-window pages (Settings, Recycle Bin, Downloads): preserves explicit duplicates, new tabs,
+    /// session/startup restoration, reopened closed tabs, and cross-window tab moves.
+    SingletonsOnly,
+    /// Singletons plus folders when `Settings::reuse_existing_tab` is enabled (explicit "Open in new tab" / middle-click).
+    RespectSetting,
+    /// Always switch to an existing tab showing the folder (ordinary folder opens and external shell/IPC opens).
+    AlwaysForFolders,
+}
+
+fn should_reuse_tab_for(loc: &Location, reuse: TabReuse, reuse_existing_tab: bool, this_pc_opens_home: bool) -> bool {
+    if one_tab_per_window(loc) {
+        return true;
+    }
+    match reuse {
+        TabReuse::SingletonsOnly => false,
+        TabReuse::RespectSetting => should_reuse_tab(loc, reuse_existing_tab),
+        TabReuse::AlwaysForFolders => is_switchable_folder(loc, this_pc_opens_home) || should_reuse_tab(loc, reuse_existing_tab),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TabMatch {
+    tab: usize,
+    right_pane: bool,
+}
+
+/// Finds an existing tab and pane showing `target`:
+/// 1. the active pane of `active`,
+/// 2. the other pane of `active` when `allow_active_other_pane` is true (external opens / singletons; false for in-tab
+///    navigation so one pane of a split tab can still open the folder shown in its sibling pane),
+/// 3. another tab whose focused/only pane shows `target`,
+/// 4. another tab whose unfocused split pane shows `target`.
+fn find_matching_tab(
+    tabs: &[(Location, Option<Location>, bool)],
+    active: usize,
+    target: &Location,
+    this_pc_opens_home: bool,
+    allow_active_other_pane: bool,
+) -> Option<TabMatch> {
+    let matches = |loc: &Location| same_place(loc, target, this_pc_opens_home);
+    if let Some((left, right, right_active)) = tabs.get(active) {
+        let active_is_right = right.is_some() && *right_active;
+        let active_loc = if active_is_right { right.as_ref().unwrap() } else { left };
+        if matches(active_loc) {
+            return Some(TabMatch { tab: active, right_pane: active_is_right });
+        }
+        if allow_active_other_pane && let Some(r) = right {
+            let other_loc = if active_is_right { left } else { r };
+            if matches(other_loc) {
+                return Some(TabMatch { tab: active, right_pane: !active_is_right });
+            }
+        }
+    }
+    for (i, (left, right, right_active)) in tabs.iter().enumerate() {
+        if i == active {
+            continue;
+        }
+        let focused_is_right = right.is_some() && *right_active;
+        let focused_loc = if focused_is_right { right.as_ref().unwrap() } else { left };
+        if matches(focused_loc) {
+            return Some(TabMatch { tab: i, right_pane: focused_is_right });
+        }
+    }
+    for (i, (left, right, right_active)) in tabs.iter().enumerate() {
+        if i == active {
+            continue;
+        }
+        if let Some(r) = right {
+            let other_is_right = !*right_active;
+            let other_loc = if other_is_right { r } else { left };
+            if matches(other_loc) {
+                return Some(TabMatch { tab: i, right_pane: other_is_right });
+            }
+        }
+    }
+    None
 }
 
 /// Where a new tab asked for by the user starts: Home, or the place of the tab in front when the setting says "the current
@@ -2763,7 +2946,7 @@ impl Workspace {
             None if prefs.startup == crate::settings::StartupPref::Pages && !prefs.startup_pages.is_empty() => {
                 for t in &prefs.startup_pages {
                     let loc = parse_location(t).unwrap_or(Location::Home);
-                    this.open_tab(loc, window, cx);
+                    this.open_tab_with(loc, TabReuse::SingletonsOnly, window, cx);
                 }
                 this.activate(0, window, cx);
             }
@@ -2773,9 +2956,9 @@ impl Workspace {
             // The place Win+E asks for may be one of the restored tabs already (the session saved when the window last closed has the
             // tab this very request added): it comes to the front instead of one more tab of the same place each time the window is
             // closed and Win+E opens it again.
-            match this.tab_showing_place(&loc, prefs.this_pc_opens_home, cx) {
-                Some(ix) => this.activate(ix, window, cx),
-                None => this.open_tab(loc, window, cx),
+            match this.tab_matching(&loc, this.active, true, cx) {
+                Some(found) => this.activate_match(found, window, cx),
+                None => this.open_tab_with(loc, TabReuse::AlwaysForFolders, window, cx),
             }
         }
         // The tabs a window opens WITH are simply there: the opening animation is for a tab that is opened in a window one is looking
@@ -3009,7 +3192,7 @@ impl Workspace {
         // The saved layout wins: a default split would already occupy the pane we need to restore.
         let previous = std::mem::replace(&mut self.single_pane_once, true);
         for tab in tabs {
-            self.open_tab(session_place(tab), window, cx);
+            self.open_tab_with(session_place(tab), TabReuse::SingletonsOnly, window, cx);
         }
         self.single_pane_once = previous;
         for (ix, loc, active) in panes_to_restore(panes, self.tabs.len() - start) {
@@ -3277,6 +3460,35 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            FolderEvent::OpenFolder { loc, new_tab } => {
+                let from_tab = this.tabs.iter().position(|t| t.left == *emitter || t.right.as_ref() == Some(emitter));
+                this.studio.floating_rail = false;
+                if this.switch_to_existing_folder(loc, from_tab, window, cx) {
+                    return;
+                }
+                if *new_tab {
+                    let front = cx.global::<crate::settings::Settings>().focus_new_tab;
+                    this.open_tab_beside_with(loc.clone(), None, front, TabReuse::AlwaysForFolders, window, cx);
+                } else {
+                    emitter.update(cx, |v, cx| v.navigate(loc.clone(), cx));
+                    this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                    this.focus_active(window, cx);
+                }
+            }
+            FolderEvent::OpenFolderSelecting(loc, name) => {
+                let from_tab = this.tabs.iter().position(|t| t.left == *emitter || t.right.as_ref() == Some(emitter));
+                this.studio.floating_rail = false;
+                if this.switch_to_existing_folder(loc, from_tab, window, cx) {
+                    this.active_tab().update(cx, |v, cx| v.select_now(name.clone(), cx));
+                } else {
+                    emitter.update(cx, |v, cx| {
+                        v.set_reselect(name.clone());
+                        v.navigate(loc.clone(), cx);
+                    });
+                    this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                    this.focus_active(window, cx);
+                }
+            }
             FolderEvent::OpenInNewTab(loc) => {
                 // a view asked for by name (disk usage) is what the user wants to see now
                 let wanted = matches!(loc, Location::DiskUsage(_));
@@ -3362,15 +3574,26 @@ impl Workspace {
         tab
     }
 
-    /// `open_tab`, then selects `select` (a name in that folder) once it is listed.
+    /// `open_tab` (switching to an existing tab for folders), then selects `select` (a name in that folder).
     pub fn open_tab_selecting(&mut self, loc: Location, select: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab_selecting_with(loc, select, TabReuse::AlwaysForFolders, window, cx);
+    }
+
+    fn open_tab_selecting_with(
+        &mut self,
+        loc: Location,
+        select: Option<String>,
+        reuse: TabReuse,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // a file to be shown selected, asked for by another program: one pane, if so set (discussion 1244: "the same folder open on
         // both sides makes it harder to spot the selection")
         self.single_pane_once = select.is_some() && cx.global::<crate::settings::Settings>().reveal_single_pane;
-        self.open_tab(loc, window, cx);
+        self.open_tab_with(loc, reuse, window, cx);
         self.single_pane_once = false;
         if let Some(name) = select {
-            self.active_tab().update(cx, |v, _| v.set_reselect(name));
+            self.active_tab().update(cx, |v, cx| v.select_now(name, cx));
         }
     }
 
@@ -3388,17 +3611,61 @@ impl Workspace {
         })
     }
 
-    /// A tab that shows `loc` in one of its panes: the active one when it does, else the first.
-    /// The tab (the one in front first) that shows `loc`, with This PC and Home taken for one place when `this_pc_opens_home` sends
-    /// This PC to Home.
-    fn tab_showing_place(&self, loc: &Location, this_pc_opens_home: bool, cx: &App) -> Option<usize> {
-        let shows = |t: &Tab| std::iter::once(&t.left).chain(t.right.as_ref()).any(|v| same_place(v.read(cx).location(), loc, this_pc_opens_home));
-        if self.tabs.get(self.active).is_some_and(shows) { Some(self.active) } else { self.tabs.iter().position(shows) }
+    fn tab_panes_locations(&self, cx: &App) -> Vec<(Location, Option<Location>, bool)> {
+        self.tabs
+            .iter()
+            .map(|t| (t.left.read(cx).location().clone(), t.right.as_ref().map(|r| r.read(cx).location().clone()), t.right_active))
+            .collect()
+    }
+
+    fn tab_matching(&self, loc: &Location, active: usize, allow_active_other_pane: bool, cx: &App) -> Option<TabMatch> {
+        let this_pc_opens_home = cx.global::<crate::settings::Settings>().this_pc_opens_home;
+        find_matching_tab(&self.tab_panes_locations(cx), active, loc, this_pc_opens_home, allow_active_other_pane)
+    }
+
+    fn activate_match(&mut self, found: TabMatch, window: &mut Window, cx: &mut Context<Self>) {
+        if found.tab >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[found.tab].right.is_some() {
+            self.tabs[found.tab].right_active = found.right_pane;
+        }
+        if found.tab == self.active {
+            self.filter_arrow_used = false;
+            self.finish_address_edit();
+            self.focus_active(window, cx);
+            cx.notify();
+        } else {
+            self.activate(found.tab, window, cx);
+        }
+    }
+
+    /// Switches to an existing tab in this window showing `loc` for an ordinary folder open, leaving the originating tab and
+    /// destination state untouched. Compared dual-pane tabs and non-folder views stay in place.
+    pub(super) fn switch_to_existing_folder(
+        &mut self,
+        loc: &Location,
+        from_tab: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let this_pc_opens_home = cx.global::<crate::settings::Settings>().this_pc_opens_home;
+        if !is_switchable_folder(loc, this_pc_opens_home) {
+            return false;
+        }
+        let active = from_tab.unwrap_or(self.active);
+        if self.tabs.get(active).is_some_and(|t| t.left.read(cx).is_compared()) {
+            return false;
+        }
+        if let Some(found) = self.tab_matching(loc, active, false, cx) {
+            self.activate_match(found, window, cx);
+            return true;
+        }
+        false
     }
 
     fn tab_showing(&self, loc: &Location, cx: &App) -> Option<usize> {
-        let shows = |t: &Tab| std::iter::once(&t.left).chain(t.right.as_ref()).any(|v| v.read(cx).location() == loc);
-        if self.tabs.get(self.active).is_some_and(shows) { Some(self.active) } else { self.tabs.iter().position(shows) }
+        self.tab_matching(loc, self.active, true, cx).map(|m| m.tab)
     }
 
     /// A folder opened in a new tab from outside the file list (the sidebar, the folder tree, the address bar, a bookmark), by a
@@ -3412,10 +3679,22 @@ impl Workspace {
     /// A tab the user opens in this window, shown at once (`front`) or left behind, with `select` selected in it. "New tabs open
     /// beside the current one" puts it right after the tab in front instead of at the end (#1783).
     fn open_tab_beside(&mut self, loc: Location, select: Option<String>, front: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab_beside_with(loc, select, front, TabReuse::RespectSetting, window, cx);
+    }
+
+    fn open_tab_beside_with(
+        &mut self,
+        loc: Location,
+        select: Option<String>,
+        front: bool,
+        reuse: TabReuse,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (from, count) = (self.active, self.tabs.len());
         let me = self.tabs.get(from).map(|t| t.left.entity_id());
         let openers: Vec<Option<EntityId>> = self.tabs.iter().map(|t| t.opener).collect();
-        self.open_tab_selecting(loc, select, window, cx);
+        self.open_tab_selecting_with(loc, select, reuse, window, cx);
         // (a page that is open once per window may have come to the front instead)
         let added = self.tabs.len() > count;
         let beside = me.filter(|_| added && cx.global::<crate::settings::Settings>().new_tabs_beside);
@@ -3432,13 +3711,18 @@ impl Workspace {
     }
 
     pub fn open_tab(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab_with(loc, TabReuse::RespectSetting, window, cx);
+    }
+
+    fn open_tab_with(&mut self, loc: Location, reuse_mode: TabReuse, window: &mut Window, cx: &mut Context<Self>) {
         // Settings, the Recycle Bin and HyperDownload's page are one tab per window: a second request goes to the tab that is there
         // (issues 281, 300, 1412). Home is not in this rule: a new tab IS a Home tab.
-        let reuse = should_reuse_tab(&loc, cx.global::<crate::settings::Settings>().reuse_existing_tab);
+        let s = cx.global::<crate::settings::Settings>();
+        let reuse = should_reuse_tab_for(&loc, reuse_mode, s.reuse_existing_tab, s.this_pc_opens_home);
         if reuse
-            && let Some(ix) = self.tab_showing(&loc, cx)
+            && let Some(found) = self.tab_matching(&loc, self.active, true, cx)
         {
-            self.activate(ix, window, cx);
+            self.activate_match(found, window, cx);
             return;
         }
         let view = self.new_view(loc, window, cx);
@@ -3781,7 +4065,7 @@ impl Workspace {
             .filter(|p| p.is_dir());
         let front = self.tabs.get(self.active).map(|t| t.view().read(cx).location().clone());
         let start = own.map(Location::Path).unwrap_or_else(|| new_tab_start(current, front));
-        self.open_tab_beside(start, None, true, window, cx);
+        self.open_tab_beside_with(start, None, true, TabReuse::SingletonsOnly, window, cx);
         if cx.global::<crate::settings::Settings>().new_tab_address {
             // (on the next frame: the new tab's address bar is not drawn yet, and a focus target outside the frame is dropped)
             cx.on_next_frame(window, |this, window, cx| this.begin_address_edit(window, cx));
@@ -3966,7 +4250,7 @@ impl Workspace {
             Item::action(t!("Yeni sekme"), MenuIcon::Lucide(L::Plus), act(|ws, _, w, cx| ws.open_new_tab(w, cx))).hint("Ctrl+T"),
             Item::action(t!("Sekmeyi çoğalt"), MenuIcon::Lucide(L::Copy), act(|ws, ix, w, cx| {
                 if let Some(loc) = ws.tabs.get(ix).map(|t| t.view().read(cx).location().clone()) {
-                    ws.open_tab_beside(loc, None, true, w, cx);
+                    ws.open_tab_beside_with(loc, None, true, TabReuse::SingletonsOnly, w, cx);
                 }
             }))
             .hint("Ctrl+Shift+K"),
@@ -3994,7 +4278,7 @@ impl Workspace {
             Item::Separator,
             Item::action(t!("Kapatılan sekmeyi yeniden aç"), MenuIcon::Lucide(L::RotateCcw), act(|ws, _, w, cx| {
                 if let Some(loc) = ws.closed.pop() {
-                    ws.open_tab(loc, w, cx);
+                    ws.open_tab_with(loc, TabReuse::SingletonsOnly, w, cx);
                 }
             }))
             .hint("Ctrl+Shift+T")
@@ -4350,7 +4634,7 @@ impl Workspace {
                 PaletteEvent::Tab { closed: true, id } => {
                     if *id < this.closed.len() {
                         let loc = this.closed.remove(*id);
-                        this.open_tab(loc, window, cx);
+                        this.open_tab_with(loc, TabReuse::SingletonsOnly, window, cx);
                     }
                 }
             }
@@ -4525,16 +4809,13 @@ impl Workspace {
                         crate::picker::pick_address_file(this, tab, path.clone(), window, cx);
                     } else if let Some(parent) = path.parent().map(Path::to_path_buf) {
                         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        let same_dir = tab.read(cx).current_dir().is_some_and(|d| d.as_os_str().eq_ignore_ascii_case(parent.as_os_str()));
+                        let same_dir = tab.read(cx).current_dir().is_some_and(|d| same_folder_path(&d, &parent));
                         if same_dir {
                             if !name.is_empty() {
                                 tab.update(cx, |v, cx| v.select_now(name, cx));
                             }
                         } else {
-                            if !name.is_empty() {
-                                tab.update(cx, |v, _| v.set_reselect(name));
-                            }
-                            this.navigate(Location::Path(parent), window, cx);
+                            this.navigate_selecting(Location::Path(parent), (!name.is_empty()).then_some(name), window, cx);
                         }
                         restore_focus(this, window, cx, false);
                     }
@@ -4553,10 +4834,7 @@ impl Workspace {
                                             crate::picker::pick_address_file(ws, tab, p, window, cx);
                                         } else if is_file && let Some(parent) = p.parent().map(Path::to_path_buf) {
                                             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                            if !name.is_empty() {
-                                                tab.update(cx, |v, _| v.set_reselect(name));
-                                            }
-                                            ws.navigate(Location::Path(parent), window, cx);
+                                            ws.navigate_selecting(Location::Path(parent), (!name.is_empty()).then_some(name), window, cx);
                                             ws.focus_active(window, cx);
                                         } else {
                                             ws.navigate(Location::Path(p), window, cx);
@@ -4689,14 +4967,35 @@ impl Workspace {
             self.open_tab_beside(loc, None, true, window, cx);
             return;
         }
+        if self.switch_to_existing_folder(&loc, None, window, cx) {
+            return;
+        }
         self.active_tab().clone().update(cx, |v, cx| v.navigate(loc, cx));
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         self.focus_active(window, cx);
     }
 
+    fn navigate_selecting(&mut self, loc: Location, select: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.studio.floating_rail = false;
+        if self.switch_to_existing_folder(&loc, None, window, cx) {
+            if let Some(name) = select {
+                self.active_tab().update(cx, |v, cx| v.select_now(name, cx));
+            }
+            return;
+        }
+        if let Some(name) = select {
+            self.active_tab().update(cx, |v, _| v.set_reselect(name));
+        }
+        self.navigate(loc, window, cx);
+    }
+
     /// A click on a folder of the address bar: a folder above the one shown is gone up to as Up goes, keeping one's place in it
     /// (`FolderView::go_up_to`, issue 1003); any other is an ordinary visit.
     fn go_by_crumb(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        self.studio.floating_rail = false;
+        if self.switch_to_existing_folder(&loc, None, window, cx) {
+            return;
+        }
         if rf_core::history::child_toward(self.active_tab().read(cx).location(), &loc).is_none() {
             self.navigate(loc, window, cx);
             return;
@@ -6918,7 +7217,7 @@ impl Workspace {
                             this.release_tab(ix, window, cx);
                         }
                         let _ = handle.update(cx, |_, w, cx| {
-                            ws.update(cx, |t, cx| t.open_tab(loc, w, cx));
+                            ws.update(cx, |t, cx| t.open_tab_with(loc, TabReuse::SingletonsOnly, w, cx));
                             w.activate_window();
                         });
                     }
@@ -12005,7 +12304,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SelectTab9, window, cx| this.select_tab_number(9, window, cx)))
             .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
                 if let Some(loc) = this.closed.pop() {
-                    this.open_tab(loc, window, cx);
+                    this.open_tab_with(loc, TabReuse::SingletonsOnly, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusAddress, window, cx| this.begin_address_edit(window, cx)))
@@ -12016,7 +12315,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &DuplicateTab, window, cx| {
                 let loc = this.active_tab().read(cx).location().clone();
-                this.open_tab_beside(loc, None, true, window, cx);
+                this.open_tab_beside_with(loc, None, true, TabReuse::SingletonsOnly, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseOtherTabs, window, cx| this.close_other_tabs(window, cx)))
             .on_action(cx.listener(|this, _: &CloseAllTabs, window, cx| this.close_all_tabs(window, cx)))
@@ -12045,7 +12344,7 @@ impl Render for Workspace {
                 if let Some(d) = crate::settings::app_dir() {
                     let d = d.join("icon-themes");
                     let _ = std::fs::create_dir_all(&d);
-                    this.open_tab(Location::Path(d), window, cx);
+                    this.open_tab_with(Location::Path(d), TabReuse::AlwaysForFolders, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &EditFiles, _, cx| {
@@ -13620,5 +13919,151 @@ mod this_pc_start_tests {
         for m in ["C:/Users", "shell:RecycleBinFolder", "--quick-search"] {
             assert!(!names_no_folder_for(m, true), "{m:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod existing_tab_switch_tests {
+    use super::{TabMatch, TabReuse, find_matching_tab, is_switchable_folder, same_folder_path, same_place, should_reuse_tab_for};
+    use rf_core::Location;
+    use std::path::{Path, PathBuf};
+
+    fn loc(s: &str) -> Location {
+        Location::Path(PathBuf::from(s))
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path normalization rules")]
+    fn windows_paths_compare_sensibly_without_filesystem_io() {
+        let same = |a: &str, b: &str| same_folder_path(Path::new(a), Path::new(b));
+        // Casing, slashes, trailing separators, dot segments, drive roots, verbatim prefixes
+        assert!(same(r"C:\Users\Kaz\Projects", r"c:\users\kaz\projects"));
+        assert!(same(r"C:\Users\Kaz\Projects", r"C:\Users\Kaz\Projects\"));
+        assert!(same(r"C:\Users\Kaz\Projects", "C:/Users/Kaz/Projects/"));
+        assert!(same(r"C:\Users\Kaz\Projects", "c://users/kaz/projects/"));
+        assert!(same(r"C:\Users\Kaz\Projects", r"C:\\Users\\.\Kaz\Sub\..\Projects\"));
+        assert!(same(r"C:\", r"c:\"));
+        assert!(same(r"C:\", "c:/"));
+        assert!(same(r"C:\", "c:"));
+        assert!(same(r"C:\", r"\\?\C:\"));
+        assert!(same(r"C:\Users\Kaz", r"\\?\C:\Users\Kaz"));
+        assert!(same(r"C:\Users\Kaz", r"\\?\c:\users\kaz\"));
+        // UNC shares and servers
+        assert!(same(r"\\NAS\Share\Renders", r"\\nas\share\renders\"));
+        assert!(same(r"\\NAS\Share\Renders", "//nas/share/renders/"));
+        assert!(same(r"\\NAS\Share\Renders", r"\\?\UNC\nas\share\renders\"));
+        assert!(same(r"\\NAS\Share", r"\\nas\share\"));
+        assert!(same(r"\\NAS", r"\\nas\"));
+        // Unicode case folding without collapsing distinct characters
+        assert!(same(r"C:\Fotoğraflar", r"c:\fotoğraflar\"));
+        assert!(!same(r"C:\ı", r"C:\i"));
+        // Device / volume verbatim paths stay distinct from drive paths
+        assert!(same(r"\\?\Volume{1234}\Dir", r"\\?\volume{1234}\dir\"));
+        assert!(!same(r"\\?\Volume{1234}\Dir", r"C:\Dir"));
+        // WSL: server & distro case-insensitive, Linux path inside distro stays case-sensitive
+        assert!(same(r"\\wsl.localhost\Ubuntu\home\kaz", r"\\WSL.LOCALHOST\ubuntu\home\kaz\"));
+        assert!(same(r"\\wsl$\Ubuntu\home\kaz", r"\\WSL$\ubuntu\home\kaz\"));
+        assert!(same(r"\\wsl.localhost\Ubuntu\home\kaz", r"\\?\UNC\wsl.localhost\Ubuntu\home\kaz"));
+        assert!(!same(r"\\wsl.localhost\Ubuntu\home\Kaz", r"\\wsl.localhost\Ubuntu\home\kaz"));
+        // Remote URLs: scheme/host case-insensitive, trailing slash ignored, remote path & credentials case-sensitive
+        assert!(same("ftp://HOST/Dir/", "FTP://host/Dir"));
+        assert!(same("sftp://User:Pass@HOST/Dir/", "sftp://User:Pass@host/Dir"));
+        assert!(!same("sftp://User:Pass@host/Dir", "sftp://User:Pass@host/dir"));
+        assert!(!same("sftp://User:Pass@host/Dir", "sftp://User:pass@host/Dir"));
+        // Distinct folders never match
+        assert!(!same(r"C:\Users\Kaz", r"C:\Users\Kaz2"));
+        assert!(!same(r"C:\Users\Kaz", r"D:\Users\Kaz"));
+        assert!(!same(r"\\nas\a", r"\\nas\b"));
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path normalization rules")]
+    fn same_place_handles_folders_libraries_and_shell_locations() {
+        assert!(same_place(&loc(r"C:\Work\HAJIN"), &loc("c:/work/hajin/"), true));
+        let lib_a = Location::Library { file: PathBuf::from(r"C:\Libs\Videos.library-ms"), name: "Videos".into() };
+        let lib_b = Location::Library { file: PathBuf::from("c:/libs/videos.library-ms"), name: "Videolar".into() };
+        assert!(same_place(&lib_a, &lib_b, true));
+        let sh_a = Location::Shell { parsing: r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\Phone\DCIM".into(), name: "DCIM".into() };
+        let sh_b = Location::Shell { parsing: r"::{20d04fe0-3aea-1069-a2d8-08002b30309d}\phone\dcim\".into(), name: String::new() };
+        assert!(same_place(&sh_a, &sh_b, true));
+        let du_a = Location::DiskUsage(PathBuf::from(r"C:\Work"));
+        let du_b = Location::DiskUsage(PathBuf::from("c:/work/"));
+        assert!(same_place(&du_a, &du_b, true));
+    }
+
+    #[test]
+    fn tab_reuse_policy_preserves_intentional_duplicates_and_switches_ordinary_opens() {
+        let folder = loc(r"C:\Work\HAJIN");
+        let lib = Location::Library { file: PathBuf::from(r"C:\Libs\Docs.library-ms"), name: "Docs".into() };
+        let phone = Location::Shell { parsing: r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\Phone".into(), name: "Phone".into() };
+        let this_pc = Location::this_pc();
+
+        // Ordinary switchable folders vs non-folder views
+        assert!(is_switchable_folder(&folder, true));
+        assert!(is_switchable_folder(&lib, true));
+        assert!(is_switchable_folder(&phone, true));
+        assert!(!is_switchable_folder(&this_pc, true));
+        assert!(is_switchable_folder(&this_pc, false));
+        assert!(!is_switchable_folder(&Location::Home, true));
+        assert!(!is_switchable_folder(&Location::Tag(1), true));
+        assert!(!is_switchable_folder(&Location::Search { root: PathBuf::from(r"C:\Work"), query: "shot".into() }, true));
+        assert!(!is_switchable_folder(&Location::DiskUsage(PathBuf::from(r"C:\Work")), true));
+
+        // Explicit Duplicate Tab, Ctrl+T / +, Session Restore, Startup Pages, Reopen Closed Tab, Cross-Window Drag
+        assert!(!should_reuse_tab_for(&folder, TabReuse::SingletonsOnly, false, true));
+        assert!(!should_reuse_tab_for(&folder, TabReuse::SingletonsOnly, true, true));
+        assert!(!should_reuse_tab_for(&Location::Home, TabReuse::SingletonsOnly, true, true));
+        for page in [Location::Settings, Location::RecycleBin, Location::Downloads] {
+            assert!(should_reuse_tab_for(&page, TabReuse::SingletonsOnly, false, true));
+        }
+
+        // Explicit "Open in new tab" / middle-click respects the setting (off by default => duplicate allowed)
+        assert!(!should_reuse_tab_for(&folder, TabReuse::RespectSetting, false, true));
+        assert!(should_reuse_tab_for(&folder, TabReuse::RespectSetting, true, true));
+        assert!(!should_reuse_tab_for(&Location::Home, TabReuse::RespectSetting, true, true));
+
+        // Ordinary folder opens & external shell/IPC opens switch even with `reuse_existing_tab = false`
+        assert!(should_reuse_tab_for(&folder, TabReuse::AlwaysForFolders, false, true));
+        assert!(should_reuse_tab_for(&lib, TabReuse::AlwaysForFolders, false, true));
+        assert!(should_reuse_tab_for(&phone, TabReuse::AlwaysForFolders, false, true));
+        assert!(!should_reuse_tab_for(&Location::Home, TabReuse::AlwaysForFolders, false, true));
+        assert!(!should_reuse_tab_for(&this_pc, TabReuse::AlwaysForFolders, false, true));
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path normalization rules")]
+    fn find_matching_tab_switches_existing_tabs_and_preserves_split_panes() {
+        let a = loc(r"C:\Work\Alpha");
+        let b = loc(r"C:\Work\Beta");
+        let c = loc(r"C:\Work\Gamma");
+
+        // Ordinary switch from Tab 0 to Tab 1 with different casing/trailing slash/verbatim prefix
+        let tabs = vec![(a.clone(), None, false), (b.clone(), None, false)];
+        assert_eq!(
+            find_matching_tab(&tabs, 0, &loc(r"\\?\c:\work\beta\"), true, false),
+            Some(TabMatch { tab: 1, right_pane: false })
+        );
+        // Already open in active tab: stay on active tab even when a duplicate exists elsewhere
+        let dupes = vec![(a.clone(), None, false), (a.clone(), None, false)];
+        assert_eq!(find_matching_tab(&dupes, 0, &loc("c:/work/alpha/"), true, false), Some(TabMatch { tab: 0, right_pane: false }));
+        assert_eq!(find_matching_tab(&dupes, 1, &loc("c:/work/alpha/"), true, false), Some(TabMatch { tab: 1, right_pane: false }));
+        // Non-open folder returns None
+        assert_eq!(find_matching_tab(&tabs, 0, &c, true, false), None);
+
+        // Active split tab: navigating in Right (Beta) to Left's folder (Alpha) does not steal focus to Left,
+        // while external opens (`allow_active_other_pane = true`) can focus Left.
+        let split_active = vec![(a.clone(), Some(b.clone()), true), (c.clone(), None, false)];
+        assert_eq!(find_matching_tab(&split_active, 0, &a, true, false), None);
+        assert_eq!(find_matching_tab(&split_active, 0, &a, true, true), Some(TabMatch { tab: 0, right_pane: false }));
+        assert_eq!(find_matching_tab(&split_active, 0, &b, true, false), Some(TabMatch { tab: 0, right_pane: true }));
+        assert_eq!(find_matching_tab(&split_active, 0, &c, true, false), Some(TabMatch { tab: 1, right_pane: false }));
+
+        // Destination in an unfocused pane of another split tab focuses that pane
+        let split_dest = vec![(a.clone(), None, false), (b.clone(), Some(c.clone()), false)];
+        assert_eq!(find_matching_tab(&split_dest, 0, &c, true, false), Some(TabMatch { tab: 1, right_pane: true }));
+
+        // Prefer a tab whose focused/only pane shows the target over an unfocused split pane
+        let prefer_focused = vec![(a.clone(), None, false), (b.clone(), Some(c.clone()), false), (c.clone(), None, false)];
+        assert_eq!(find_matching_tab(&prefer_focused, 0, &c, true, false), Some(TabMatch { tab: 2, right_pane: false }));
     }
 }
