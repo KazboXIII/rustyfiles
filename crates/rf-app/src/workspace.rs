@@ -8266,7 +8266,7 @@ impl Workspace {
         // Studio needs space for the leading folder, a possible ellipsis,
         // the final chevron and the editable area after the current folder.
         let occupied = |crumbs: &[(String, Location)]| {
-            let fixed = if studio { 96. + 4. * crumbs.len() as f32 } else { 60. };
+            let fixed = if studio { 120. + 8. * crumbs.len() as f32 } else { 60. };
             fixed + crumbs.iter().map(|(l, _)| est(l)).sum::<f32>()
         };
         while crumbs.len() > 2 && occupied(&crumbs) > budget {
@@ -8369,7 +8369,11 @@ impl Workspace {
                     .rounded(theme::RADIUS_SM)
                     .whitespace_nowrap()
                     .when(last, |d| d.font_weight(FontWeight::MEDIUM))
-                    .when(studio && last, |d| d.min_w_0().overflow_hidden().text_ellipsis().mr(px(8.)))
+                    // On unusually wide fonts let ancestors yield before the current folder.
+                    .when(studio && !last, |d| d.min_w(px(23.)).overflow_hidden().text_ellipsis())
+                    .when(studio && last, |d| d.min_w_0().flex_shrink_0()
+                        .max_w(px((budget - if leaf_only { 8. } else { 126. }).max(32.)))
+                        .overflow_hidden().text_ellipsis().mr(px(8.)))
                     .when(!last, |d| d.text_color(p.text_secondary))
                     .hover(|s| s.bg(p.hover).text_color(p.text))
                     .child(crate::rtl::display_text(&label))
