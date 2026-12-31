@@ -30,12 +30,22 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use rf_core::attrs;
 
 use crate::search::{Matcher, for_each_raw};
+
+#[path = "nameindex_accel.rs"]
+mod accel;
+use accel::{SearchAccel, SearchResultKey, TokenizedResultKey, WarmSearchCache};
+
+enum AccelMatch {
+    All,
+    Cancelled,
+    Names(Arc<Vec<u32>>),
+}
 
 const NONE: u32 = u32::MAX;
 const DIR: u8 = 1;
@@ -163,6 +173,14 @@ pub struct Index {
     journal: Option<(u64, i64)>,
     /// Changes when ids do (compaction): a refresh worked out before then is not applied.
     generation: u64,
+    /// Monotonic mutation counter (incremented on every refresh that changes entries and on
+    /// compaction): invalidates `cache` automatically so stale results are never served.
+    revision: u64,
+    /// Bounded, lazily warmed search accelerator (built off the UI thread and never under a write
+    /// lock; `None` while cold or when a drive exceeds the auxiliary memory bounds).
+    accel: OnceLock<Option<SearchAccel>>,
+    /// Ephemeral, in-memory-only warm query & prefix-narrowing cache, guarded by `revision`.
+    cache: parking_lot::Mutex<WarmSearchCache>,
 }
 
 /// Every different name once: UTF-8 in one pool, name `k` is `pool[off[k]..off[k + 1]]`.
@@ -435,6 +453,17 @@ pub fn catch_up_locked(lock: &parking_lot::RwLock<Option<Index>>, cancel: &Atomi
         (ix.root.clone(), ix.journal.ok_or(crate::usn::Gap::Lost)?)
     };
     let (frns, next) = crate::usn::changed_folders(&root, id, from, 200_000)?;
+    if frns.is_empty() {
+        if next != from {
+            let mut g = lock.write();
+            if let Some(ix) = g.as_mut()
+                && ix.journal.map(|j| j.0) == Some(id)
+            {
+                ix.journal = Some((id, next));
+            }
+        }
+        return Ok(0);
+    }
     let plan = {
         let g = lock.read();
         let ix = g.as_ref().ok_or(crate::usn::Gap::Lost)?;
@@ -633,9 +662,45 @@ impl Index {
         self.parent.len() - self.removed
     }
 
-    /// Bytes held (arrays, names and lookups).
+    /// Bytes held (arrays, names, lookups and any warmed search accelerator).
     pub fn memory(&self) -> usize {
-        self.parent.capacity() * 4 + self.name_id.capacity() * 4 + self.flags.capacity() + self.names.memory() + self.dirs.memory() + self.frn.capacity() * 13
+        self.parent.capacity() * 4
+            + self.name_id.capacity() * 4
+            + self.flags.capacity()
+            + self.names.memory()
+            + self.dirs.memory()
+            + self.frn.capacity() * 13
+            + self.accel.get().and_then(Option::as_ref).map_or(0, SearchAccel::memory)
+    }
+
+    /// Monotonic mutation revision of this index (bumps on refresh mutations and compaction).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Builds the bounded search accelerator once if not yet warmed. Call only from a background
+    /// thread under a shared read lock (never on the UI thread or under a write lock).
+    pub fn warm_search_accel(&self) {
+        let _ = self.accel.get_or_init(|| {
+            SearchAccel::try_build(
+                self.names.len(),
+                |k| std::str::from_utf8(self.names.get(k)).unwrap_or(""),
+                rf_core::entry::fold_search,
+                &self.name_id,
+                &self.flags,
+                REMOVED,
+            )
+        });
+    }
+
+    /// Whether the bounded search accelerator is currently warmed and active.
+    pub fn accel_ready(&self) -> bool {
+        self.accel.get().is_some_and(Option::is_some)
+    }
+
+    /// Clears ephemeral in-memory query caches (e.g. when the user clears search history).
+    pub fn clear_search_cache(&self) {
+        self.cache.lock().clear();
     }
 
     /// Different names held (each stored once).
@@ -659,7 +724,21 @@ impl Index {
     fn empty(root: PathBuf) -> Index {
         let mut names = Names::new();
         names.intern(b"");
-        Index { root, parent: vec![NONE], name_id: vec![0], flags: vec![DIR], names, dirs: IdTable::new(), removed: 0, frn: HashMap::new(), journal: None, generation: 0 }
+        Index {
+            root,
+            parent: vec![NONE],
+            name_id: vec![0],
+            flags: vec![DIR],
+            names,
+            dirs: IdTable::new(),
+            removed: 0,
+            frn: HashMap::new(),
+            journal: None,
+            generation: 0,
+            revision: 0,
+            accel: OnceLock::new(),
+            cache: parking_lot::Mutex::new(WarmSearchCache::new()),
+        }
     }
 
     /// Walks `root` (blocking; `cancel` stops it, returning what was found so far).
@@ -854,23 +933,75 @@ impl Index {
     /// Entries under `under` (the root when `None`) whose name matches `pattern` (substring, or
     /// a glob with `*` / `?`), at most `max`, in index order. `None` when `under` isn't indexed.
     pub fn search(&self, pattern: &str, under: Option<&Path>, include_hidden: bool, max: usize) -> Option<Vec<PathBuf>> {
-        let under = match under {
+        self.search_cancellable(pattern, under, include_hidden, max, &AtomicBool::new(false))
+    }
+
+    /// Cancellable [`Self::search`]. Uses the warmed bounded accelerator and revision-guarded
+    /// warm query cache when available; falls back to the established parallel scan while cold or
+    /// on drives exceeding the accelerator memory caps.
+    pub fn search_cancellable(&self, pattern: &str, under: Option<&Path>, include_hidden: bool, max: usize, cancel: &AtomicBool) -> Option<Vec<PathBuf>> {
+        let under = self.resolve_under(under)?;
+        if max == 0 || cancel.load(Ordering::Relaxed) {
+            return Some(Vec::new());
+        }
+        let cache_key = SearchResultKey { pattern: pattern.to_string(), under, include_hidden };
+        if let Some(cached) = self.cache.lock().get_search(self.revision, &cache_key, max) {
+            return Some(cached.into_iter().map(|i| self.path(i)).collect());
+        }
+
+        let entry_ids = if let Some(accel) = self.accel.get().and_then(Option::as_ref) {
+            self.search_with_accel(accel, pattern, under, include_hidden, max, cancel)
+        } else {
+            self.search_baseline_ids(pattern, under, include_hidden, max, cancel)
+        };
+        if !cancel.load(Ordering::Relaxed) {
+            self.cache.lock().put_search(self.revision, cache_key, entry_ids.clone(), max);
+        }
+        Some(entry_ids.into_iter().map(|i| self.path(i)).collect())
+    }
+
+    fn resolve_under(&self, under: Option<&Path>) -> Option<Option<u32>> {
+        match under {
             Some(p) => {
                 // inside a folder the index leaves out: not ours to answer (the disk is walked)
                 if p.ancestors().take_while(|a| a.starts_with(&self.root) && *a != self.root.as_path()).any(skipped) {
                     return None;
                 }
-                Some(self.node_of(p)?)
+                Some(Some(self.node_of(p)?))
             }
-            None => None,
-        };
-        let (matched, any) = self.name_matches(pattern);
-        if !any {
-            return Some(Vec::new());
+            None => Some(None),
+        }
+    }
+
+    /// Memoizes parent-folder validity across adjacent sibling entries in the same directory.
+    #[inline]
+    fn valid_cached(&self, i: u32, hidden: bool, under: Option<u32>, last_parent: &mut Option<u32>, last_ok: &mut bool) -> bool {
+        if Some(i) == under {
+            return self.valid(i, hidden, under);
+        }
+        let f = self.flags[i as usize];
+        if f & REMOVED != 0 || (!hidden && f & HIDDEN != 0) {
+            return false;
+        }
+        let p = self.parent[i as usize];
+        if *last_parent == Some(p) {
+            return *last_ok;
+        }
+        let ok = self.valid(p, hidden, under);
+        *last_parent = Some(p);
+        *last_ok = ok;
+        ok
+    }
+
+    /// Established filename search engine (parallel name bitset + parallel entry scan) with
+    /// cancellation and sibling parent-validity memoization.
+    fn search_baseline_ids(&self, pattern: &str, under: Option<u32>, include_hidden: bool, max: usize, cancel: &AtomicBool) -> Vec<u32> {
+        let (matched, any) = self.name_matches_cancellable(pattern, cancel);
+        if !any || cancel.load(Ordering::Relaxed) {
+            return Vec::new();
         }
         let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16);
         let matched = &matched;
-        // then the entries carrying one of them
         let n = self.parent.len();
         let per = n.div_ceil(threads).max(1);
         let found = Mutex::new(Vec::<(usize, Vec<u32>)>::new());
@@ -884,8 +1015,10 @@ impl Index {
                 let (found, stop) = (&found, &stop);
                 s.spawn(move || {
                     let mut hits = Vec::new();
+                    let mut lp = None;
+                    let mut lok = false;
                     for i in lo.max(1)..hi {
-                        if stop.load(Ordering::Relaxed) {
+                        if i & 1023 == 0 && (stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed)) {
                             break;
                         }
                         if self.flags[i] & REMOVED != 0 {
@@ -893,7 +1026,7 @@ impl Index {
                         }
                         let k = self.name_id[i] as usize;
                         let hit = matched[k / 64] & (1 << (k % 64)) != 0;
-                        if hit && self.valid(i as u32, include_hidden, under) {
+                        if hit && self.valid_cached(i as u32, include_hidden, under, &mut lp, &mut lok) {
                             hits.push(i as u32);
                             if hits.len() >= max {
                                 break;
@@ -904,13 +1037,350 @@ impl Index {
                 });
             }
         });
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         let mut parts = found.into_inner().unwrap();
         parts.sort_unstable_by_key(|p| p.0);
-        Some(parts.into_iter().flat_map(|p| p.1).take(max).map(|i| self.path(i)).collect())
+        parts.into_iter().flat_map(|p| p.1).take(max).collect()
+    }
+
+    fn search_with_accel(&self, accel: &SearchAccel, pattern: &str, under: Option<u32>, include_hidden: bool, max: usize, cancel: &AtomicBool) -> Vec<u32> {
+        let matched = self.match_names_accel(accel, pattern, cancel);
+        let names = match matched {
+            AccelMatch::Cancelled => return Vec::new(),
+            AccelMatch::All => {
+                let mut out = Vec::with_capacity(max.min(256));
+                let mut lp = None;
+                let mut lok = false;
+                for i in 1..self.parent.len() {
+                    if i & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+                        return Vec::new();
+                    }
+                    if self.flags[i] & REMOVED == 0 && self.valid_cached(i as u32, include_hidden, under, &mut lp, &mut lok) {
+                        out.push(i as u32);
+                        if out.len() >= max {
+                            break;
+                        }
+                    }
+                }
+                return out;
+            }
+            AccelMatch::Names(v) => v,
+        };
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let split = names.partition_point(|&k| k < accel.names_up_to);
+        let base_names = &names[..split];
+        let total_entries = self.parent.len();
+        let entry_threshold = total_entries / 4;
+        let mut postings_sum = 0usize;
+        for &k in base_names {
+            postings_sum = postings_sum.saturating_add(accel.entries_of(k).len());
+            if postings_sum > entry_threshold {
+                break;
+            }
+        }
+        if base_names.len() <= 2_048 && postings_sum <= entry_threshold {
+            let mut lp = None;
+            let mut lok = false;
+            let mut out = accel.kway_merge_entries(base_names, max, cancel, |i| {
+                self.flags[i as usize] & REMOVED == 0 && self.valid_cached(i, include_hidden, under, &mut lp, &mut lok)
+            });
+            // Delta entries added after `accel` was snapshotted all have ids >= `entries_up_to`.
+            if out.len() < max && !cancel.load(Ordering::Relaxed) {
+                let delta_start = (accel.entries_up_to as usize).max(1);
+                for i in delta_start..total_entries {
+                    if i & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+                        return Vec::new();
+                    }
+                    if self.flags[i] & REMOVED != 0 {
+                        continue;
+                    }
+                    let nid = self.name_id[i];
+                    if names.binary_search(&nid).is_ok() && self.valid_cached(i as u32, include_hidden, under, &mut lp, &mut lok) {
+                        out.push(i as u32);
+                        if out.len() >= max {
+                            break;
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        // Large posting set (e.g. single-letter query): build bitset and scan with early exit.
+        let mut bitset = vec![0u64; self.names.len().div_ceil(64)];
+        for &k in names.iter() {
+            bitset[k as usize / 64] |= 1u64 << (k % 64);
+        }
+        let mut out = Vec::with_capacity(max.min(256));
+        let mut lp = None;
+        let mut lok = false;
+        for i in 1..total_entries {
+            if i & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            if self.flags[i] & REMOVED != 0 {
+                continue;
+            }
+            let k = self.name_id[i] as usize;
+            if bitset[k / 64] & (1u64 << (k % 64)) != 0 && self.valid_cached(i as u32, include_hidden, under, &mut lp, &mut lok) {
+                out.push(i as u32);
+                if out.len() >= max {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Matches distinct names using the pre-folded arena, trigram index and prefix narrowing cache.
+    fn match_names_accel(&self, accel: &SearchAccel, pattern: &str, cancel: &AtomicBool) -> AccelMatch {
+        if cancel.load(Ordering::Relaxed) {
+            return AccelMatch::Cancelled;
+        }
+        let m = Matcher::new(pattern);
+        if matches!(m, Matcher::All) {
+            return AccelMatch::All;
+        }
+        let trimmed = pattern.trim();
+        let names_len = self.names.len();
+        let base_n = accel.names_up_to as usize;
+
+        // 1. Plain substring (no wildcards, no `ext:`): supports exact & prefix narrowing cache.
+        if !trimmed.contains(['*', '?']) && !matches!(m, Matcher::Ext(..)) {
+            let folded = rf_core::entry::fold_search(trimmed);
+            if folded.is_empty() {
+                return AccelMatch::All;
+            }
+            if let Some(cached) = self.cache.lock().exact_name_set(self.revision, &folded) {
+                return AccelMatch::Names(cached);
+            }
+            let mut tris = Vec::new();
+            accel::extract_trigrams(&folded, &mut tris);
+            let superset = self.cache.lock().best_superset(self.revision, &folded);
+            let min_tri = accel.min_posting_len(&tris);
+            let needle = folded.as_bytes();
+            let mut matched = Vec::new();
+
+            if let Some(prev) = superset
+                && min_tri.is_none_or(|t| prev.len() <= t)
+            {
+                // Incremental typing narrowing: refine the cached superset directly.
+                for (step, &k) in prev.iter().enumerate() {
+                    if step & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+                        return AccelMatch::Cancelled;
+                    }
+                    let hit = if (k as usize) < base_n {
+                        accel::contains_bytes(accel.folded_bytes(k), needle)
+                    } else {
+                        m.is_match(std::str::from_utf8(self.names.get(k)).unwrap_or(""))
+                    };
+                    if hit {
+                        matched.push(k);
+                    }
+                }
+            } else if let Some(cands) = accel.intersect_trigrams(&tris, cancel) {
+                matched.reserve(cands.len().min(1024));
+                for (step, k) in cands.into_iter().enumerate() {
+                    if step & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+                        return AccelMatch::Cancelled;
+                    }
+                    if accel::contains_bytes(accel.folded_bytes(k), needle) {
+                        matched.push(k);
+                    }
+                }
+                for k in base_n..names_len {
+                    if m.is_match(std::str::from_utf8(self.names.get(k as u32)).unwrap_or("")) {
+                        matched.push(k as u32);
+                    }
+                }
+            } else {
+                if cancel.load(Ordering::Relaxed) {
+                    return AccelMatch::Cancelled;
+                }
+                // Short query (< 3 chars) or trigram table disabled: scan pre-folded arena.
+                self.scan_folded_names(accel, base_n, cancel, |k| accel::contains_bytes(accel.folded_bytes(k), needle), &mut matched);
+                if cancel.load(Ordering::Relaxed) {
+                    return AccelMatch::Cancelled;
+                }
+                for k in base_n..names_len {
+                    if m.is_match(std::str::from_utf8(self.names.get(k as u32)).unwrap_or("")) {
+                        matched.push(k as u32);
+                    }
+                }
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return AccelMatch::Cancelled;
+            }
+            let out = Arc::new(matched);
+            self.cache.lock().put_name_set(self.revision, folded, (*out).clone());
+            return AccelMatch::Names(out);
+        }
+
+        // 2. Glob pattern (no `ext:`): intersect trigrams of literal runs >= 3 chars.
+        if !matches!(m, Matcher::Ext(..)) {
+            let folded = rf_core::entry::fold_search(trimmed);
+            if folded == "*" {
+                return AccelMatch::All;
+            }
+            let mut tris = Vec::new();
+            accel::extract_glob_trigrams(&folded, &mut tris);
+            let mut matched = Vec::new();
+            if let Some(cands) = accel.intersect_trigrams(&tris, cancel) {
+                for (step, k) in cands.into_iter().enumerate() {
+                    if step & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+                        return AccelMatch::Cancelled;
+                    }
+                    if accel::glob_match_folded(&folded, accel.folded(k)) {
+                        matched.push(k);
+                    }
+                }
+            } else {
+                if cancel.load(Ordering::Relaxed) {
+                    return AccelMatch::Cancelled;
+                }
+                self.scan_folded_names(accel, base_n, cancel, |k| accel::glob_match_folded(&folded, accel.folded(k)), &mut matched);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return AccelMatch::Cancelled;
+            }
+            for k in base_n..names_len {
+                if m.is_match(std::str::from_utf8(self.names.get(k as u32)).unwrap_or("")) {
+                    matched.push(k as u32);
+                }
+            }
+            return AccelMatch::Names(Arc::new(matched));
+        }
+
+        // 3. `ext:` / `-ext:` pattern: narrow by `f.name` trigrams or small `f.exts` union.
+        let nf = rf_core::namefilter::parse(pattern);
+        let folded_name = rf_core::entry::fold_search(nf.name.trim());
+        let mut tris = Vec::new();
+        if !folded_name.is_empty() {
+            if folded_name.contains(['*', '?']) {
+                accel::extract_glob_trigrams(&folded_name, &mut tris);
+            } else {
+                accel::extract_trigrams(&folded_name, &mut tris);
+            }
+        }
+        let mut cands_opt = accel.intersect_trigrams(&tris, cancel);
+        if cands_opt.is_none() && !cancel.load(Ordering::Relaxed) && accel.has_trigrams() && !nf.exts.is_empty() && nf.exts.len() <= 8 {
+            let mut all_ok = true;
+            let mut union: Vec<u32> = Vec::new();
+            for ext in &nf.exts {
+                let dotted = rf_core::entry::fold_search(&format!(".{ext}"));
+                let mut etris = Vec::new();
+                accel::extract_trigrams(&dotted, &mut etris);
+                if etris.is_empty() {
+                    all_ok = false;
+                    break;
+                }
+                match accel.intersect_trigrams(&etris, cancel) {
+                    Some(list) => union = if union.is_empty() { list } else { accel::union_sorted(&union, &list) },
+                    None => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if all_ok && !cancel.load(Ordering::Relaxed) {
+                cands_opt = Some(union);
+            }
+        }
+        let mut matched = Vec::new();
+        if let Some(cands) = cands_opt {
+            for (step, k) in cands.into_iter().enumerate() {
+                if step & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+                    return AccelMatch::Cancelled;
+                }
+                if m.is_match(std::str::from_utf8(self.names.get(k)).unwrap_or("")) {
+                    matched.push(k);
+                }
+            }
+        } else {
+            if cancel.load(Ordering::Relaxed) {
+                return AccelMatch::Cancelled;
+            }
+            let name_is_glob = folded_name.contains(['*', '?']);
+            self.scan_folded_names(
+                accel,
+                base_n,
+                cancel,
+                |k| {
+                    let raw = std::str::from_utf8(self.names.get(k)).unwrap_or("");
+                    if !nf.ext_ok(raw) {
+                        return false;
+                    }
+                    if folded_name.is_empty() {
+                        true
+                    } else if name_is_glob {
+                        accel::glob_match_folded(&folded_name, accel.folded(k))
+                    } else {
+                        accel::contains_bytes(accel.folded_bytes(k), folded_name.as_bytes())
+                    }
+                },
+                &mut matched,
+            );
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return AccelMatch::Cancelled;
+        }
+        for k in base_n..names_len {
+            if m.is_match(std::str::from_utf8(self.names.get(k as u32)).unwrap_or("")) {
+                matched.push(k as u32);
+            }
+        }
+        AccelMatch::Names(Arc::new(matched))
+    }
+
+    /// Scans `0..base_n` in ascending order, parallelizing only above a size threshold to avoid
+    /// thread-spawn overhead on small indexes.
+    fn scan_folded_names(&self, _accel: &SearchAccel, base_n: usize, cancel: &AtomicBool, pred: impl Fn(u32) -> bool + Sync, out: &mut Vec<u32>) {
+        if base_n < 65_536 {
+            for k in 0..base_n as u32 {
+                if k & 2047 == 0 && cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if pred(k) {
+                    out.push(k);
+                }
+            }
+            return;
+        }
+        let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 8);
+        let per = base_n.div_ceil(threads).max(1);
+        let mut parts: Vec<Vec<u32>> = vec![Vec::new(); base_n.div_ceil(per)];
+        std::thread::scope(|s| {
+            for (c, part) in parts.iter_mut().enumerate() {
+                let lo = c * per;
+                let hi = (lo + per).min(base_n);
+                let pred = &pred;
+                s.spawn(move || {
+                    for k in lo..hi {
+                        if k & 2047 == 0 && cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if pred(k as u32) {
+                            part.push(k as u32);
+                        }
+                    }
+                });
+            }
+        });
+        for part in parts {
+            out.extend_from_slice(&part);
+        }
     }
 
     /// Which distinct names match `pattern`: a bit per name (see [`Self::search`]).
+    #[cfg(test)]
     fn name_matches(&self, pattern: &str) -> (Vec<u64>, bool) {
+        self.name_matches_cancellable(pattern, &AtomicBool::new(false))
+    }
+
+    fn name_matches_cancellable(&self, pattern: &str, cancel: &AtomicBool) -> (Vec<u64>, bool) {
         let m = Matcher::new(pattern);
         let ascii = pattern.trim().to_ascii_lowercase();
         // (the plain-bytes search is for a plain part of a name only: not a pattern, not a text with `ext:` words)
@@ -929,6 +1399,9 @@ impl Index {
                 s.spawn(move || {
                     let lo = t * words_per * 64;
                     for (w, word) in out.iter_mut().enumerate() {
+                        if w & 63 == 0 && cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
                         for b in 0..64 {
                             let k = lo + w * 64 + b;
                             if k >= names {
@@ -973,31 +1446,57 @@ impl Index {
         max: usize,
         rank: &(dyn Fn(&str) -> Option<i32> + Sync),
     ) -> Option<Vec<(i32, PathBuf, bool)>> {
-        let under = match under {
-            Some(p) => {
-                if p.ancestors().take_while(|a| a.starts_with(&self.root) && *a != self.root.as_path()).any(skipped) {
-                    return None;
-                }
-                Some(self.node_of(p)?)
-            }
-            None => None,
-        };
-        let (matched, any) = self.name_matches(pattern);
-        if !any {
+        self.search_ranked_entries_cancellable(pattern, under, include_hidden, dirs_only, max, rank, &AtomicBool::new(false))
+    }
+
+    /// Cancellable [`Self::search_ranked_entries`]. When the bounded accelerator is warm, uses
+    /// trigram narrowing, `name_entries` CSR lookup and score-band early exit; falls back to the
+    /// established engine while cold or when accelerator bounds are exceeded.
+    pub fn search_ranked_entries_cancellable(
+        &self,
+        pattern: &str,
+        under: Option<&Path>,
+        include_hidden: bool,
+        dirs_only: bool,
+        max: usize,
+        rank: &(dyn Fn(&str) -> Option<i32> + Sync),
+        cancel: &AtomicBool,
+    ) -> Option<Vec<(i32, PathBuf, bool)>> {
+        let under = self.resolve_under(under)?;
+        if max == 0 || cancel.load(Ordering::Relaxed) {
             return Some(Vec::new());
         }
-        // score the matching names, keep the best few hundred (a common fragment matches tens
-        // of thousands; the best are what is shown)
+        if let Some(accel) = self.accel.get().and_then(Option::as_ref) {
+            return Some(self.search_ranked_with_accel(accel, pattern, under, include_hidden, dirs_only, max, rank, cancel));
+        }
+        Some(self.search_ranked_baseline(pattern, under, include_hidden, dirs_only, max, rank, cancel))
+    }
+
+    fn search_ranked_baseline(
+        &self,
+        pattern: &str,
+        under: Option<u32>,
+        include_hidden: bool,
+        dirs_only: bool,
+        max: usize,
+        rank: &(dyn Fn(&str) -> Option<i32> + Sync),
+        cancel: &AtomicBool,
+    ) -> Vec<(i32, PathBuf, bool)> {
+        let (matched, any) = self.name_matches_cancellable(pattern, cancel);
+        if !any || cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         const KEEP_NAMES: usize = 600;
         let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16);
-        // a run of names per thread (one letter matches most names), joined back in name order so
-        // that the sort below keeps the very names it kept on one thread
         let per_w = matched.len().div_ceil(threads).max(1);
         let mut parts: Vec<Vec<(i32, u32)>> = vec![Vec::new(); matched.len().div_ceil(per_w)];
         std::thread::scope(|s| {
             for (c, (words, scored)) in matched.chunks(per_w).zip(parts.iter_mut()).enumerate() {
                 s.spawn(move || {
                     for (i, &word) in words.iter().enumerate() {
+                        if i & 63 == 0 && cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
                         let w = c * per_w + i;
                         let mut bits = word;
                         while bits != 0 {
@@ -1012,14 +1511,16 @@ impl Index {
                 });
             }
         });
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         let mut scored = parts.concat();
         if scored.is_empty() {
-            return Some(Vec::new());
+            return Vec::new();
         }
         scored.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         scored.truncate(KEEP_NAMES);
         let mut score_of: HashMap<u32, i32> = HashMap::with_capacity(scored.len());
-        // a bit per kept name: most entries are passed over without a look into the map
         let mut kept = vec![0u64; matched.len()];
         for (sc, k) in &scored {
             score_of.insert(*k, *sc);
@@ -1037,7 +1538,12 @@ impl Index {
                 let (found, score_of, kept) = (&found, &score_of, &kept);
                 s.spawn(move || {
                     let mut hits = Vec::new();
+                    let mut lp = None;
+                    let mut lok = false;
                     for i in lo.max(1)..hi {
+                        if i & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
                         let f = self.flags[i];
                         if f & REMOVED != 0 || (dirs_only && f & DIR == 0) {
                             continue;
@@ -1047,7 +1553,7 @@ impl Index {
                             continue;
                         }
                         let Some(&sc) = score_of.get(&id) else { continue };
-                        if self.valid(i as u32, include_hidden, under) {
+                        if self.valid_cached(i as u32, include_hidden, under, &mut lp, &mut lok) {
                             hits.push((sc, self.depth(i as u32), i as u32));
                         }
                     }
@@ -1055,9 +1561,512 @@ impl Index {
                 });
             }
         });
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         let mut hits = found.into_inner().unwrap();
         hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        Some(hits.into_iter().take(max).map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect())
+        hits.into_iter().take(max).map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect()
+    }
+
+    fn search_ranked_with_accel(
+        &self,
+        accel: &SearchAccel,
+        pattern: &str,
+        under: Option<u32>,
+        include_hidden: bool,
+        dirs_only: bool,
+        max: usize,
+        rank: &(dyn Fn(&str) -> Option<i32> + Sync),
+        cancel: &AtomicBool,
+    ) -> Vec<(i32, PathBuf, bool)> {
+        const KEEP_NAMES: usize = 600;
+        let matched = self.match_names_accel(accel, pattern, cancel);
+        let mut scored: Vec<(i32, u32)> = match matched {
+            AccelMatch::Cancelled => return Vec::new(),
+            AccelMatch::All => self.score_name_range(0..self.names.len() as u32, rank, cancel),
+            AccelMatch::Names(names) => self.score_name_slice(&names, rank, cancel),
+        };
+        if cancel.load(Ordering::Relaxed) || scored.is_empty() {
+            return Vec::new();
+        }
+        scored.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        scored.truncate(KEEP_NAMES);
+        let hits = self.collect_ranked_entries_accel(accel, &scored, under, include_hidden, dirs_only, max, cancel);
+        hits.into_iter().map(|(sc, i, dir)| (sc, self.path(i), dir)).collect()
+    }
+
+    /// Scores `names` in ascending order, parallelizing only on large candidate sets so small sets
+    /// pay zero thread-spawn overhead while keeping exact deterministic tie order.
+    fn score_name_slice(&self, names: &[u32], rank: &(dyn Fn(&str) -> Option<i32> + Sync), cancel: &AtomicBool) -> Vec<(i32, u32)> {
+        if names.len() < 16_384 {
+            let mut out = Vec::with_capacity(names.len().min(1024));
+            for (step, &k) in names.iter().enumerate() {
+                if step & 511 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                if let Some(sc) = rank(std::str::from_utf8(self.names.get(k)).unwrap_or("")) {
+                    out.push((sc, k));
+                }
+            }
+            return out;
+        }
+        let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 8);
+        let per = names.len().div_ceil(threads).max(1);
+        let mut parts: Vec<Vec<(i32, u32)>> = vec![Vec::new(); names.len().div_ceil(per)];
+        std::thread::scope(|s| {
+            for (chunk, out) in names.chunks(per).zip(parts.iter_mut()) {
+                s.spawn(move || {
+                    for (step, &k) in chunk.iter().enumerate() {
+                        if step & 511 == 0 && cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Some(sc) = rank(std::str::from_utf8(self.names.get(k)).unwrap_or("")) {
+                            out.push((sc, k));
+                        }
+                    }
+                });
+            }
+        });
+        parts.concat()
+    }
+
+    fn score_name_range(&self, range: std::ops::Range<u32>, rank: &(dyn Fn(&str) -> Option<i32> + Sync), cancel: &AtomicBool) -> Vec<(i32, u32)> {
+        let len = range.len();
+        if len < 16_384 {
+            let mut out = Vec::with_capacity(len.min(1024));
+            for k in range {
+                if k & 511 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                if let Some(sc) = rank(std::str::from_utf8(self.names.get(k)).unwrap_or("")) {
+                    out.push((sc, k));
+                }
+            }
+            return out;
+        }
+        let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 8);
+        let per = len.div_ceil(threads).max(1);
+        let mut parts: Vec<Vec<(i32, u32)>> = vec![Vec::new(); len.div_ceil(per)];
+        std::thread::scope(|s| {
+            for (c, out) in parts.iter_mut().enumerate() {
+                let lo = range.start + (c * per) as u32;
+                let hi = (lo + per as u32).min(range.end);
+                s.spawn(move || {
+                    for k in lo..hi {
+                        if k & 511 == 0 && cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Some(sc) = rank(std::str::from_utf8(self.names.get(k)).unwrap_or("")) {
+                            out.push((sc, k));
+                        }
+                    }
+                });
+            }
+        });
+        parts.concat()
+    }
+
+    /// Collects top `max` ranked entries from `scored` (already sorted descending by score) using
+    /// `accel.name_entries` CSR + delta tail, with exact score-band early exit: once a whole score
+    /// band finishes and at least `max` hits have `score >= band_score`, lower bands cannot enter
+    /// the top `max`.
+    fn collect_ranked_entries_accel(
+        &self,
+        accel: &SearchAccel,
+        scored: &[(i32, u32)],
+        under: Option<u32>,
+        include_hidden: bool,
+        dirs_only: bool,
+        max: usize,
+        cancel: &AtomicBool,
+    ) -> Vec<(i32, u32, bool)> {
+        let mut hits: Vec<(i32, u32, u32)> = Vec::new();
+        let mut lp = None;
+        let mut lok = false;
+
+        // Include any newly appended delta entries first so score-band early exit stays exact.
+        let delta_start = (accel.entries_up_to as usize).max(1);
+        let mut delta_counts_ge = false;
+        if delta_start < self.parent.len() {
+            delta_counts_ge = true;
+            let score_of: HashMap<u32, i32> = scored.iter().map(|&(sc, k)| (k, sc)).collect();
+            for i in delta_start..self.parent.len() {
+                if i & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                let f = self.flags[i];
+                if f & REMOVED != 0 || (dirs_only && f & DIR == 0) {
+                    continue;
+                }
+                let Some(&sc) = score_of.get(&self.name_id[i]) else { continue };
+                if self.valid_cached(i as u32, include_hidden, under, &mut lp, &mut lok) {
+                    hits.push((sc, self.depth(i as u32), i as u32));
+                }
+            }
+        }
+
+        let mut idx = 0usize;
+        let mut steps = 0usize;
+        while idx < scored.len() {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let band_score = scored[idx].0;
+            while idx < scored.len() && scored[idx].0 == band_score {
+                let k = scored[idx].1;
+                idx += 1;
+                if k >= accel.names_up_to {
+                    continue;
+                }
+                for &i in accel.entries_of(k) {
+                    steps += 1;
+                    if steps & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+                        return Vec::new();
+                    }
+                    let f = self.flags[i as usize];
+                    if f & REMOVED != 0 || (dirs_only && f & DIR == 0) {
+                        continue;
+                    }
+                    if self.valid_cached(i, include_hidden, under, &mut lp, &mut lok) {
+                        hits.push((band_score, self.depth(i), i));
+                    }
+                }
+            }
+            let ge = if delta_counts_ge { hits.iter().filter(|h| h.0 >= band_score).count() } else { hits.len() };
+            if ge >= max {
+                break;
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        hits.into_iter().take(max).map(|(sc, _, i)| (sc, i, self.flags[i as usize] & DIR != 0)).collect()
+    }
+
+    /// T3/Recall-inspired tokenized ranked search: supports single-word, glob, `ext:`, multi-token
+    /// filename matches (`"logo final"` -> `Logo_v2_final.psd`), and path+name cross-token matches
+    /// (`"studio logo"` -> `D:\Studio\logo.png`) using the warmed accelerator and revision-guarded
+    /// warm result cache. Falls back cleanly to [`Self::search_ranked_entries_cancellable`] while
+    /// cold.
+    pub fn search_tokenized_entries_cancellable(
+        &self,
+        query: &str,
+        under: Option<&Path>,
+        include_hidden: bool,
+        dirs_only: bool,
+        max: usize,
+        cancel: &AtomicBool,
+    ) -> Option<Vec<(i32, PathBuf, bool)>> {
+        let under_node = self.resolve_under(under)?;
+        let trimmed = query.trim();
+        if max == 0 || trimmed.is_empty() || cancel.load(Ordering::Relaxed) {
+            return Some(Vec::new());
+        }
+        let cache_key = TokenizedResultKey { query: trimmed.to_string(), under: under_node, include_hidden, dirs_only };
+        if let Some(cached) = self.cache.lock().get_tokenized(self.revision, &cache_key, max) {
+            return Some(cached.into_iter().map(|(sc, i, dir)| (sc, self.path(i), dir)).collect());
+        }
+
+        let has_ext = rf_core::namefilter::has_ext_word(trimmed);
+        let nf = has_ext.then(|| rf_core::namefilter::parse(trimmed));
+        let name_part = nf.as_ref().map_or(trimmed, |f| f.name.as_str()).trim();
+        let glob = name_part.contains(['*', '?']);
+        let folded_q = rf_core::entry::fold_search(name_part);
+        if folded_q.is_empty() && !has_ext {
+            return Some(Vec::new());
+        }
+        let flat_score = glob || folded_q.is_empty();
+
+        let Some(accel) = self.accel.get().and_then(Option::as_ref) else {
+            // Cold fallback: use the established filename engine without blocking to build accel.
+            let rank = |name: &str| {
+                if flat_score {
+                    Some(500)
+                } else {
+                    let nf_name = rf_core::entry::fold_search(name);
+                    accel::score_folded_name(&nf_name, Some(name), &folded_q, false)
+                }
+            };
+            return Some(self.search_ranked_baseline(trimmed, under_node, include_hidden, dirs_only, max, &rank, cancel));
+        };
+
+        let tokens: Vec<&str> = folded_q.split_whitespace().collect();
+        let hits: Vec<(i32, u32, bool)> = if glob || tokens.len() <= 1 {
+            const KEEP_NAMES: usize = 600;
+            let matched = self.match_names_accel(accel, trimmed, cancel);
+            let mut scored: Vec<(i32, u32)> = match matched {
+                AccelMatch::Cancelled => return Some(Vec::new()),
+                AccelMatch::All => self.score_tokenized_range(accel, 0..self.names.len() as u32, &folded_q, flat_score, cancel),
+                AccelMatch::Names(names) => self.score_tokenized_slice(accel, &names, &folded_q, flat_score, cancel),
+            };
+            if cancel.load(Ordering::Relaxed) || scored.is_empty() {
+                return Some(Vec::new());
+            }
+            scored.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            scored.truncate(KEEP_NAMES);
+            self.collect_ranked_entries_accel(accel, &scored, under_node, include_hidden, dirs_only, max, cancel)
+        } else {
+            self.search_multi_token_accel(accel, &folded_q, &tokens, nf.as_ref(), under_node, include_hidden, dirs_only, max, cancel)
+        };
+
+        if !cancel.load(Ordering::Relaxed) {
+            self.cache.lock().put_tokenized(self.revision, cache_key, hits.clone(), max);
+        }
+        Some(hits.into_iter().map(|(sc, i, dir)| (sc, self.path(i), dir)).collect())
+    }
+
+    fn score_tokenized_slice(&self, accel: &SearchAccel, names: &[u32], folded_q: &str, glob: bool, cancel: &AtomicBool) -> Vec<(i32, u32)> {
+        let mut out = Vec::with_capacity(names.len().min(1024));
+        let base_n = accel.names_up_to;
+        for (step, &k) in names.iter().enumerate() {
+            if step & 511 == 0 && cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let sc = if glob {
+                Some(500)
+            } else {
+                let raw = std::str::from_utf8(self.names.get(k)).unwrap_or("");
+                if k < base_n {
+                    accel::score_folded_name(accel.folded(k), Some(raw), folded_q, false)
+                } else {
+                    let nf = rf_core::entry::fold_search(raw);
+                    accel::score_folded_name(&nf, Some(raw), folded_q, false)
+                }
+            };
+            if let Some(sc) = sc {
+                out.push((sc, k));
+            }
+        }
+        out
+    }
+
+    fn score_tokenized_range(&self, accel: &SearchAccel, range: std::ops::Range<u32>, folded_q: &str, glob: bool, cancel: &AtomicBool) -> Vec<(i32, u32)> {
+        let mut out = Vec::with_capacity(range.len().min(1024));
+        let base_n = accel.names_up_to;
+        for k in range {
+            if k & 511 == 0 && cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let sc = if glob {
+                Some(500)
+            } else {
+                let raw = std::str::from_utf8(self.names.get(k)).unwrap_or("");
+                if k < base_n {
+                    accel::score_folded_name(accel.folded(k), Some(raw), folded_q, false)
+                } else {
+                    let nf = rf_core::entry::fold_search(raw);
+                    accel::score_folded_name(&nf, Some(raw), folded_q, false)
+                }
+            };
+            if let Some(sc) = sc {
+                out.push((sc, k));
+            }
+        }
+        out
+    }
+
+    /// Multi-token search using trigram intersection across tokens for filename hits, plus bounded
+    /// leaf-anchored path+name matching (`"studio logo"` -> `D:\Studio\logo.png`).
+    fn search_multi_token_accel(
+        &self,
+        accel: &SearchAccel,
+        folded_q: &str,
+        tokens: &[&str],
+        filter: Option<&rf_core::namefilter::NameFilter>,
+        under: Option<u32>,
+        include_hidden: bool,
+        dirs_only: bool,
+        max: usize,
+        cancel: &AtomicBool,
+    ) -> Vec<(i32, u32, bool)> {
+        const KEEP_NAMES: usize = 600;
+        let base_n = accel.names_up_to as usize;
+        let names_len = self.names.len();
+
+        // Pass 1: All tokens match inside the filename (intersect trigrams across all >= 3-char tokens).
+        let mut all_tris = Vec::new();
+        let mut tmp = Vec::new();
+        for tok in tokens {
+            accel::extract_trigrams(tok, &mut tmp);
+            all_tris.extend_from_slice(&tmp);
+        }
+        if all_tris.len() > 1 {
+            all_tris.sort_unstable();
+            all_tris.dedup();
+        }
+
+        let mut scored: Vec<(i32, u32)> = Vec::new();
+        let score_cand = |k: u32, scored: &mut Vec<(i32, u32)>| {
+            let raw = std::str::from_utf8(self.names.get(k)).unwrap_or("");
+            if filter.is_some_and(|f| !f.ext_ok(raw)) { return; }
+            let sc = if (k as usize) < base_n {
+                accel::score_folded_name(accel.folded(k), Some(raw), folded_q, false)
+            } else {
+                let nf = rf_core::entry::fold_search(raw);
+                accel::score_folded_name(&nf, Some(raw), folded_q, false)
+            };
+            if let Some(sc) = sc {
+                scored.push((sc, k));
+            }
+        };
+
+        if let Some(cands) = accel.intersect_trigrams(&all_tris, cancel) {
+            for (step, k) in cands.into_iter().enumerate() {
+                if step & 511 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                score_cand(k, &mut scored);
+            }
+            for k in base_n..names_len {
+                score_cand(k as u32, &mut scored);
+            }
+        } else if !cancel.load(Ordering::Relaxed) {
+            // Short tokens only (< 3 chars) or trigram table capped on very large drive:
+            // fast parallel prefilter on pre-folded arena (every token present or joined form).
+            let mut cands = Vec::new();
+            let joined: String = tokens.iter().copied().collect();
+            let joined_bytes = joined.as_bytes();
+            self.scan_folded_names(
+                accel,
+                base_n,
+                cancel,
+                |k| {
+                    let fb = accel.folded_bytes(k);
+                    tokens.iter().all(|t| accel::contains_bytes(fb, t.as_bytes())) || accel::contains_bytes(fb, joined_bytes)
+                },
+                &mut cands,
+            );
+            for (step, k) in cands.into_iter().enumerate() {
+                if step & 511 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                score_cand(k, &mut scored);
+            }
+            for k in base_n..names_len {
+                score_cand(k as u32, &mut scored);
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        scored.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        scored.truncate(KEEP_NAMES);
+        let mut name_hits = self.collect_ranked_entries_accel(accel, &scored, under, include_hidden, dirs_only, max, cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+
+        // Pass 2: Cross-path match (`"studio logo"` finds `D:\Studio\logo.png`) when the leaf
+        // token matches the filename and earlier tokens match ancestor folder names.
+        if name_hits.len() < max {
+            let leaf = tokens.iter().copied().rev().find(|t| t.chars().count() >= 2).unwrap_or(tokens[tokens.len() - 1]);
+            let other_tokens: Vec<&str> = tokens.iter().copied().filter(|&t| t != leaf).collect();
+            if !other_tokens.is_empty() {
+                let mut leaf_tris = Vec::new();
+                accel::extract_trigrams(leaf, &mut leaf_tris);
+                let leaf_cands: Vec<u32> = match accel.intersect_trigrams(&leaf_tris, cancel) {
+                    Some(v) => v,
+                    None if !cancel.load(Ordering::Relaxed) => {
+                        let mut v = Vec::new();
+                        let lb = leaf.as_bytes();
+                        self.scan_folded_names(accel, base_n, cancel, |k| accel::contains_bytes(accel.folded_bytes(k), lb), &mut v);
+                        v
+                    }
+                    None => return Vec::new(),
+                };
+                let mut leaf_scored: Vec<(i32, u32)> = Vec::new();
+                for (step, k) in leaf_cands.into_iter().enumerate() {
+                    if step & 511 == 0 && cancel.load(Ordering::Relaxed) {
+                        return Vec::new();
+                    }
+                    let raw = std::str::from_utf8(self.names.get(k)).unwrap_or("");
+                    if filter.is_some_and(|f| !f.ext_ok(raw)) { continue; }
+                    if let Some(sc) = accel::score_folded_name(accel.folded(k), Some(raw), leaf, false) {
+                        leaf_scored.push((sc, k));
+                    }
+                }
+                leaf_scored.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                leaf_scored.truncate(400);
+
+                let already: std::collections::HashSet<u32> = name_hits.iter().map(|&(_, id, _)| id).collect();
+                let mut path_hits: Vec<(i32, u32, u32)> = Vec::new();
+                let mut inspected = 0usize;
+                const MAX_PATH_INSPECT: usize = 20_000;
+                let mut lp = None;
+                let mut lok = false;
+                'outer: for (lsc, k) in leaf_scored {
+                    for &i in accel.entries_of(k) {
+                        inspected += 1;
+                        if inspected > MAX_PATH_INSPECT {
+                            break 'outer;
+                        }
+                        if inspected & 511 == 0 && cancel.load(Ordering::Relaxed) {
+                            return Vec::new();
+                        }
+                        if already.contains(&i) {
+                            continue;
+                        }
+                        let f = self.flags[i as usize];
+                        if f & REMOVED != 0 || (dirs_only && f & DIR == 0) {
+                            continue;
+                        }
+                        if !self.valid_cached(i, include_hidden, under, &mut lp, &mut lok) {
+                            continue;
+                        }
+                        if other_tokens.iter().all(|tok| self.entry_or_ancestors_contain(accel, i, tok.as_bytes())) {
+                            let sc = (lsc / 3).clamp(120, 275);
+                            path_hits.push((sc, self.depth(i), i));
+                        }
+                    }
+                }
+                // Newly created and renamed files are appended after the snapshot.
+                // Include those before ranking, even if the name already existed elsewhere.
+                for id in accel.entries_up_to as usize..self.parent.len() {
+                    if id & 511 == 0 && cancel.load(Ordering::Relaxed) { return Vec::new(); }
+                    let i = id as u32;
+                    let f = self.flags[id];
+                    if f & REMOVED != 0 || (dirs_only && f & DIR == 0) || already.contains(&i) { continue; }
+                    let raw = self.name(i);
+                    if filter.is_some_and(|f| !f.ext_ok(raw)) { continue; }
+                    let folded = rf_core::entry::fold_search(raw);
+                    if let Some(lsc) = accel::score_folded_name(&folded, Some(raw), leaf, false)
+                        && self.valid_cached(i, include_hidden, under, &mut lp, &mut lok)
+                        && other_tokens.iter().all(|tok| self.entry_or_ancestors_contain(accel, i, tok.as_bytes()))
+                    {
+                        path_hits.push(((lsc / 3).clamp(120, 275), self.depth(i), i));
+                    }
+                }
+                path_hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+                let need = max.saturating_sub(name_hits.len());
+                for (sc, _, i) in path_hits.into_iter().take(need) {
+                    name_hits.push((sc, i, self.flags[i as usize] & DIR != 0));
+                }
+                name_hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(self.depth(a.1).cmp(&self.depth(b.1))).then(a.1.cmp(&b.1)));
+                name_hits.truncate(max);
+            }
+        }
+        name_hits
+    }
+
+    /// Checks whether entry `i`'s own name or any ancestor folder name contains `needle` (folded
+    /// UTF-8 bytes) without allocating a `PathBuf`.
+    fn entry_or_ancestors_contain(&self, accel: &SearchAccel, mut i: u32, needle: &[u8]) -> bool {
+        while i != 0 && i != NONE {
+            let nid = self.name_id[i as usize];
+            let matched = if nid < accel.names_up_to {
+                accel::contains_bytes(accel.folded_bytes(nid), needle)
+            } else {
+                let nf = rf_core::entry::fold_search(self.name(i));
+                accel::contains_bytes(nf.as_bytes(), needle)
+            };
+            if matched {
+                return true;
+            }
+            i = self.parent[i as usize];
+        }
+        false
     }
 
     fn depth(&self, mut i: u32) -> u32 {
@@ -1143,12 +2152,17 @@ impl Index {
         if r.generation != self.generation {
             return false;
         }
+        let mut mutated = false;
         for d in r.dirs {
             for k in d.removed {
                 self.mark_removed(d.node, k);
+                mutated = true;
             }
             for (k, f) in d.flags {
-                self.flags[k as usize] = f;
+                if self.flags[k as usize] != f {
+                    self.flags[k as usize] = f;
+                    mutated = true;
+                }
             }
             for a in d.added {
                 let id = self.push(d.node, &a.name, a.flags);
@@ -1158,6 +2172,19 @@ impl Index {
                 if let Some(sub) = a.sub {
                     self.graft(&sub, id);
                 }
+                mutated = true;
+            }
+        }
+        if mutated {
+            self.revision = self.revision.wrapping_add(1);
+            // Never rebuild the accelerator synchronously under the write lock; if the delta tail
+            // grows large, drop it in O(1) so searches fall back until re-warmed in the background.
+            let stale_accel = self.accel.get().and_then(Option::as_ref).is_some_and(|a| {
+                self.names.len().saturating_sub(a.names_up_to as usize) > 8_192
+                    || self.parent.len().saturating_sub(a.entries_up_to as usize) > 32_768
+            });
+            if stale_accel {
+                self.accel = OnceLock::new();
             }
         }
         true
@@ -1274,6 +2301,9 @@ impl Index {
             frn: HashMap::new(),
             journal: self.journal,
             generation: self.generation + 1,
+            revision: self.revision.wrapping_add(1),
+            accel: OnceLock::new(),
+            cache: parking_lot::Mutex::new(WarmSearchCache::new()),
         };
         for i in 1..n {
             let p = self.parent[i];
@@ -1470,7 +2500,21 @@ impl Index {
         let mut names = Names { pool, off, lookup: IdTable::new() };
         names.rebuild_lookup();
         let journal = (jnext >= 0).then_some((jid, jnext));
-        let mut ix = Index { root, parent, name_id, flags, names, dirs: IdTable::new(), removed, frn: frns.into_iter().zip(nodes).collect(), journal, generation: 0 };
+        let mut ix = Index {
+            root,
+            parent,
+            name_id,
+            flags,
+            names,
+            dirs: IdTable::new(),
+            removed,
+            frn: frns.into_iter().zip(nodes).collect(),
+            journal,
+            generation: 0,
+            revision: 0,
+            accel: OnceLock::new(),
+            cache: parking_lot::Mutex::new(WarmSearchCache::new()),
+        };
         ix.index_dirs();
         if let Some(p) = ix.read_position(path) {
             ix.journal = Some(p);

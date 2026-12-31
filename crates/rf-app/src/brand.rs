@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use gpui_kit::RenderImage;
 
-/// The wordmark's SVG: ink `#f2f0ec` for "rusty", ember for "files" and the logo's own colours.
+// Display name only. Existing executable, storage and IPC identities remain stable.
+pub const APP_NAME: &str = "LightFiles";
+
+/// Outlined LightFiles lettering and the original folder mark.
 pub const WORDMARK: &str = include_str!("../assets/rustyfiles-wordmark.svg");
 
 /// The small app mark SVG (used where a compact rustyfiles badge is needed, e.g. HyperSearch: issue 2295).

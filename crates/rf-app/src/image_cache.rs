@@ -99,6 +99,13 @@ pub fn row_icon_px() -> u32 {
     ui_px(16)
 }
 
+/// Use the same empty folder for every ordinary pin. Asking for a thumbnail of each
+/// pinned path would show its contents and could wake a disconnected network drive.
+pub(crate) fn studio_pin_icon(shell: Option<&str>) -> &str {
+    static FOLDER: OnceLock<String> = OnceLock::new();
+    shell.unwrap_or_else(|| FOLDER.get_or_init(|| rf_win::thumbs::stand_in(true, "").to_string_lossy().into_owned()))
+}
+
 /// Takes back what `lookup` charged for a picture that was asked for and then dropped before it was made.
 fn forget_pending(thumb_use: &mut HashMap<u64, (u64, usize)>, thumb_cost: &mut usize, key: u64) {
     if let Some((_, bytes)) = thumb_use.remove(&key) {
@@ -691,6 +698,16 @@ impl ImageCache {
             .flatten()
     }
 
+    /// Explicit artwork wins over the user folder's This PC icon, including
+    /// when a redirected Documents or Downloads has no desktop.ini of its own.
+    pub(crate) fn studio_folder_icon_ui(&mut self, path: &Path, shell: Option<&str>, px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        if !path.to_string_lossy().starts_with(r"\\") && !rf_win::ftp::is_remote(path)
+            && let Some(custom) = self.custom_folder_icon_ui(path, px, cx) {
+            return Some(custom);
+        }
+        self.shell_icon_ui(studio_pin_icon(shell), px, cx)
+    }
+
     /// `desktop.ini` is only read on a worker. Until it lands, prefer the pack: a real custom icon flips the row back
     /// on the redraw. The generation is part of the key, so F5/Properties re-checks.
     fn folder_check_async(&mut self, path: PathBuf, modified_ms: i64, attrs: u32, cx: &mut Context<Self>) -> bool {
@@ -900,15 +917,36 @@ impl ImageCache {
         r
     }
 
+    /// Recent items can be offline or still waiting for metadata. Use a local
+    /// stand-in so asking for the type icon never opens the target.
+    pub(crate) fn studio_type_icon_ui(&mut self, ext: &str, px: u32) -> Option<Arc<RenderImage>> {
+        let size = ui_px(px);
+        let key = key_of(&[&"studio-type", &ext, &size]);
+        self.lookup(key, || Request::new(key, rf_win::thumbs::stand_in(false, ext), size, Kind::Icon), false)
+    }
+
     /// Use the same worker queue, cache budget and cancellation as ordinary tiles. The
     /// gallery has its own key so a small shell preview cannot be reused for a large card.
     pub(crate) fn gallery_thumbnail(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-        if e.is_dir() || e.is_cloud_placeholder() || rf_win::ftp::is_remote(dir) || !rf_win::pane_picture::handles(Path::new(&*e.name)) {
-            return self.thumbnail_fit(dir, e, size, size, cx);
+        if e.is_dir() || e.is_cloud_placeholder() || rf_win::ftp::is_remote(dir) {
+            return None;
         }
+        // A provider can decline a particular file. Ask only for its thumbnail so
+        // the caller can center the type icon instead of cropping it like a photo.
+        let kind = if rf_win::pane_picture::handles(Path::new(&*e.name)) {
+            Kind::Thumbnail
+        } else if matches!(&*e.ext, "pdf" | "docx" | "xlsx" | "pptx") {
+            Kind::ThumbnailOnly
+        } else if crate::icons::has_sure_thumbnail(e) || self.entry_category(dir, e, cx) == crate::icons::Category::Video {
+            return self.thumbnail_fit(dir, e, size, size, cx);
+        } else if crate::icons::may_have_thumbnail(e) {
+            Kind::ThumbnailOnly
+        } else {
+            return None;
+        };
         let key = file_picture_key(false, dir, &e.name, &(e.modified_ms, e.size), ("gallery", size));
         let result = self.lookup(key, || {
-            let mut request = Request::new(key, dir.join(&*e.name), size, Kind::Thumbnail);
+            let mut request = Request::new(key, dir.join(&*e.name), size, kind);
             request.gallery = true;
             request.fit = Some(size);
             request
@@ -1176,6 +1214,17 @@ mod tests {
     // (not `super::*`: the toolkit's glob import brings a `test` attribute of its own that shadows the standard one)
     use super::{FAILED_RETRY_AFTER, cost, failed_retry_due, file_picture_key, folder_icon_is_real, folder_icon_shows_on_pin, folder_keeps_shell_icon, forget_pending, refresh_folder_icons, row_icon_px, set_ui_scale, shell_own_picture};
     use crate::settings::IconThemePref;
+
+    #[test]
+    fn studio_pins_share_a_plain_folder_but_keep_known_shell_items() {
+        let ordinary = super::studio_pin_icon(None);
+        assert_eq!(std::path::Path::new(ordinary), rf_win::thumbs::stand_in(true, ""));
+        for kind in rf_win::KnownFolder::PINNED_DEFAULTS {
+            let redirected = kind.this_pc_name();
+            assert_eq!(super::studio_pin_icon(Some(redirected)), redirected);
+        }
+        assert_eq!(super::studio_pin_icon(None), ordinary);
+    }
 
     /// Native mode keeps per-folder keys for any READONLY/SYSTEM folder so `Music`, `Videos` and custom folders
     /// never share or poison the plain folder slot (`"dir"` / `"dirL"`).

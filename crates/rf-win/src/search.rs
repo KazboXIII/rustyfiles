@@ -170,18 +170,24 @@ pub fn search(
     let (dirs, entries, skipped) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     let (tx, rx) = unbounded::<Vec<SearchHit>>();
 
-    // as many as the folder size engine (measured there: 8 is the sweet spot on NVMe)
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 8);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(|i| format!("rf-search-{i}"))
-        .start_handler(|_| unsafe {
-            // Below-normal CPU priority (the UI thread always wins). Not background mode: that
-            // also drops the I/O priority to the floor, and the walk crawled at ~30 000
-            // entries a second.
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        })
-        .build()?;
+    // Reuse one background-priority rayon pool across searches instead of spawning and tearing
+    // down up to 8 OS threads on every search call.
+    static SEARCH_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    let pool = SEARCH_POOL.get_or_init(|| {
+        // as many as the folder size engine (measured there: 8 is the sweet spot on NVMe)
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 8);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("rf-search-{i}"))
+            .start_handler(|_| unsafe {
+                // Below-normal CPU priority (the UI thread always wins). Not background mode: that
+                // also drops the I/O priority to the floor, and the walk crawled at ~30 000
+                // entries a second.
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            })
+            .build()
+            .expect("search thread pool")
+    });
 
     let shared = Shared {
         matcher: &matcher,

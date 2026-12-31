@@ -57,6 +57,8 @@ struct Slot {
     hold: Mutex<Hold>,
     /// Entries listed so far by the running build (0 when none is running).
     progress: Arc<AtomicUsize>,
+    /// Prevents overlapping background accelerator warm-up threads for this slot.
+    warming: AtomicBool,
 }
 
 #[derive(Default)]
@@ -317,6 +319,7 @@ pub fn start(roots: Vec<PathBuf>, dir: PathBuf) {
             save_lock: Mutex::new(()),
             hold: Mutex::new(Hold::default()),
             progress: Arc::new(AtomicUsize::new(0)),
+            warming: AtomicBool::new(false),
         });
         // NTFS: the change journal says which folders changed, once a second (cheaper than a
         // watcher on a whole drive, which a build floods with events, and it can't overflow)
@@ -368,14 +371,19 @@ fn save(slot: &Slot) {
         }
     }
     // compacting changes ids: the only step that needs the index to itself
-    {
+    let compacted = {
         let mut guard = slot.index.write();
         if let Some(ix) = guard.as_mut() {
             if ix.len() > 0 && ix.len() - ix.live() > ix.len() / 5 {
                 ix.compact();
+                true
+            } else {
+                false
             }
+        } else {
+            false
         }
-    }
+    };
     // writing the file only reads it: searches go on meanwhile
     if let Some(ix) = slot.index.read().as_ref() {
         // cleared before the write, so a change made while it runs is not forgotten
@@ -384,6 +392,30 @@ fn save(slot: &Slot) {
             slot.changed_since_save.store(true, Ordering::Relaxed);
             log::info!("indexer: saving {}: {e}", slot.file.display());
         }
+    }
+    let _ = compacted;
+}
+
+/// Warms the bounded search accelerator on a dedicated background thread under a shared read
+/// lock (never on the UI thread, never under a write lock). While warming, searches fall back to
+/// the established filename engine without waiting.
+fn spawn_warm_accel(slot: &Arc<Slot>, cancel: &Arc<AtomicBool>) {
+    if cancel.load(Ordering::Relaxed) || slot.warming.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let worker_slot = slot.clone();
+    let cancel = cancel.clone();
+    let spawned = std::thread::Builder::new().name("rf-index-warm".into()).spawn(move || {
+        if !cancel.load(Ordering::Relaxed)
+            && let Some(ix) = worker_slot.index.read().as_ref()
+            && !ix.accel_ready()
+        {
+            ix.warm_search_accel();
+        }
+        worker_slot.warming.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        slot.warming.store(false, Ordering::Release);
     }
 }
 
@@ -410,12 +442,15 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
             log::info!("indexer: {} caught up from the change journal in {:.2} s, {n} folders listed again", slot.root.display(), t.elapsed().as_secs_f32());
             slot.changed_since_save.store(true, Ordering::Relaxed);
             save(&slot);
+            spawn_warm_accel(&slot, &cancel);
             follow(slot, &cancel);
             return;
         }
         Some(Err(e)) => {
             let saved = slot.index.read().as_ref().and_then(|ix| ix.journal());
             log::info!("indexer: {}: the change journal can't tell ({e:?}; saved at {saved:?}, journal now {:?}), walking", slot.root.display(), crate::usn::query(&slot.root));
+            // Keep the loaded index fast while waiting for idle / re-walk.
+            spawn_warm_accel(&slot, &cancel);
         }
         None => {}
     }
@@ -432,7 +467,7 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
         slot.progress.store(0, Ordering::Relaxed);
         let fresh = Index::build_counting(&slot.root, &cancel, &slot.progress);
         slot.progress.store(0, Ordering::Relaxed);
-        finish_walk(&slot, fresh);
+        finish_walk(&slot, fresh, &cancel);
         follow(slot, &cancel);
         return;
     }
@@ -471,7 +506,7 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
     match fresh {
         Some((fresh, stopped)) if !stopped && !cancel.load(Ordering::Relaxed) => {
             clear_stuck(&slot.root);
-            finish_walk(&slot, fresh);
+            finish_walk(&slot, fresh, &cancel);
         }
         _ => {
             // given up (or cancelled): nothing is swapped in; the saved index, if any, keeps
@@ -484,7 +519,7 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
 /// Swaps a finished walk in, or marks the root failed when there is nothing to search and
 /// nothing was saved before. Journaled and bounded walks both end here (the fitted walk's
 /// timing is logged by the caller, in the walk thread's own terms).
-fn finish_walk(slot: &Slot, fresh: Index) {
+fn finish_walk(slot: &Arc<Slot>, fresh: Index, cancel: &Arc<AtomicBool>) {
     if fresh.is_empty() && slot.index.read().is_none() {
         slot.state.store(State::Failed as u8, Ordering::Relaxed);
     } else {
@@ -492,6 +527,7 @@ fn finish_walk(slot: &Slot, fresh: Index) {
         slot.state.store(State::Ready as u8, Ordering::Relaxed);
         slot.changed_since_save.store(true, Ordering::Relaxed);
         save(slot);
+        spawn_warm_accel(slot, cancel);
     }
 }
 
@@ -509,7 +545,7 @@ const WHOLE_SAVE_EVERY: Duration = Duration::from_secs(30 * 60);
 /// 3. keeps up with changes until cancelled.
 fn follow(slot: Arc<Slot>, cancel: &Arc<AtomicBool>) {
     if slot.journaled {
-        return follow_journal(&slot, cancel);
+        return follow_journal(slot, cancel);
     }
     let mut last_save = Instant::now();
     // A share's change reports are not to be trusted (many servers send few or none): once in
@@ -604,6 +640,7 @@ fn follow(slot: Arc<Slot>, cancel: &Arc<AtomicBool>) {
                     *s2.index.write() = Some(fresh);
                     s2.changed_since_save.store(true, Ordering::Relaxed);
                     save(&s2);
+                    spawn_warm_accel(&s2, &c2);
                 }
                 s2.rescanning.store(false, Ordering::Relaxed);
             });
@@ -639,6 +676,11 @@ fn most_specific_root<'a>(roots: impl Iterator<Item = &'a Path>, under: &Path) -
 /// Searches the index whose root holds `under`: `None` when no ready index covers it (search
 /// the disk then).
 pub fn search(pattern: &str, under: &Path, include_hidden: bool, max: usize) -> Option<Vec<PathBuf>> {
+    search_cancellable(pattern, under, include_hidden, max, &AtomicBool::new(false))
+}
+
+/// Cancellable [`search`].
+pub fn search_cancellable(pattern: &str, under: &Path, include_hidden: bool, max: usize, cancel: &AtomicBool) -> Option<Vec<PathBuf>> {
     let slot = {
         let g = service().lock();
         let s = g.as_ref()?;
@@ -648,21 +690,25 @@ pub fn search(pattern: &str, under: &Path, include_hidden: bool, max: usize) -> 
         return None;
     }
     let ix = slot.index.try_read_for(SEARCH_WAIT)?;
-    ix.as_ref()?.search(pattern, Some(under), include_hidden, max)
+    ix.as_ref()?.search_cancellable(pattern, Some(under), include_hidden, max, cancel)
 }
 
 /// [`search`] with the best matches first ([`Index::search_ranked`]): `rank` scores a name.
 pub fn search_ranked(pattern: &str, under: &Path, include_hidden: bool, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> {
-    let slot = {
-        let g = service().lock();
-        let s = g.as_ref()?;
-        s.slots.get(most_specific_root(s.slots.iter().map(|s| s.root.as_path()), under)?)?.clone()
-    };
-    if slot.state.load(Ordering::Relaxed) != State::Ready as u8 {
-        return None;
-    }
-    let ix = slot.index.try_read_for(SEARCH_WAIT)?;
-    ix.as_ref()?.search_ranked(pattern, Some(under), include_hidden, max, rank)
+    search_ranked_cancellable(pattern, under, include_hidden, max, rank, &AtomicBool::new(false))
+}
+
+/// Cancellable [`search_ranked`].
+pub fn search_ranked_cancellable(
+    pattern: &str,
+    under: &Path,
+    include_hidden: bool,
+    max: usize,
+    rank: &(dyn Fn(&str) -> Option<i32> + Sync),
+    cancel: &AtomicBool,
+) -> Option<Vec<(i32, PathBuf)>> {
+    search_ranked_entries_cancellable(pattern, under, include_hidden, false, max, rank, cancel)
+        .map(|hits| hits.into_iter().map(|(sc, p, _)| (sc, p)).collect())
 }
 
 /// [`search_ranked`] with folder flags and optional folder-only filtering ([`Index::search_ranked_entries`]).
@@ -674,6 +720,19 @@ pub fn search_ranked_entries(
     max: usize,
     rank: &(dyn Fn(&str) -> Option<i32> + Sync),
 ) -> Option<Vec<(i32, PathBuf, bool)>> {
+    search_ranked_entries_cancellable(pattern, under, include_hidden, dirs_only, max, rank, &AtomicBool::new(false))
+}
+
+/// Cancellable [`search_ranked_entries`].
+pub fn search_ranked_entries_cancellable(
+    pattern: &str,
+    under: &Path,
+    include_hidden: bool,
+    dirs_only: bool,
+    max: usize,
+    rank: &(dyn Fn(&str) -> Option<i32> + Sync),
+    cancel: &AtomicBool,
+) -> Option<Vec<(i32, PathBuf, bool)>> {
     let slot = {
         let g = service().lock();
         let s = g.as_ref()?;
@@ -683,7 +742,90 @@ pub fn search_ranked_entries(
         return None;
     }
     let ix = slot.index.try_read_for(SEARCH_WAIT)?;
-    ix.as_ref()?.search_ranked_entries(pattern, Some(under), include_hidden, dirs_only, max, rank)
+    ix.as_ref()?.search_ranked_entries_cancellable(pattern, Some(under), include_hidden, dirs_only, max, rank, cancel)
+}
+
+/// Tokenized, cancellable ranked search on the index covering `under`.
+pub fn search_tokenized_entries_cancellable(
+    query: &str,
+    under: &Path,
+    include_hidden: bool,
+    dirs_only: bool,
+    max: usize,
+    cancel: &AtomicBool,
+) -> Option<Vec<(i32, PathBuf, bool)>> {
+    let slot = {
+        let g = service().lock();
+        let s = g.as_ref()?;
+        s.slots.get(most_specific_root(s.slots.iter().map(|s| s.root.as_path()), under)?)?.clone()
+    };
+    if slot.state.load(Ordering::Relaxed) != State::Ready as u8 {
+        return None;
+    }
+    let ix = slot.index.try_read_for(SEARCH_WAIT)?;
+    ix.as_ref()?.search_tokenized_entries_cancellable(query, Some(under), include_hidden, dirs_only, max, cancel)
+}
+
+/// Searches every ready indexed root concurrently (when 2+ roots are ready) using tokenized
+/// ranking, returning `(hits, any_building, has_any_slot)`.
+pub fn search_all_tokenized_cancellable(
+    query: &str,
+    include_hidden: bool,
+    dirs_only: bool,
+    max_per_root: usize,
+    cancel: &AtomicBool,
+) -> (Vec<(i32, PathBuf, bool)>, bool, bool) {
+    let slots: Vec<Arc<Slot>> = service().lock().as_ref().map(|s| s.slots.clone()).unwrap_or_default();
+    if slots.is_empty() || cancel.load(Ordering::Relaxed) {
+        return (Vec::new(), false, !slots.is_empty());
+    }
+    let mut ready: Vec<Arc<Slot>> = Vec::new();
+    let mut any_building = false;
+    for slot in &slots {
+        match slot.state.load(Ordering::Relaxed) {
+            x if x == State::Ready as u8 => ready.push(slot.clone()),
+            x if x == State::Building as u8 => any_building = true,
+            _ => {}
+        }
+    }
+    if ready.is_empty() {
+        return (Vec::new(), any_building, true);
+    }
+    let query_slot = |slot: &Arc<Slot>| -> Vec<(i32, PathBuf, bool)> {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Some(ix) = slot.index.try_read_for(SEARCH_WAIT) else { return Vec::new() };
+        ix.as_ref()
+            .and_then(|ix| ix.search_tokenized_entries_cancellable(query, Some(&slot.root), include_hidden, dirs_only, max_per_root, cancel))
+            .unwrap_or_default()
+    };
+    let hits = if ready.len() == 1 {
+        query_slot(&ready[0])
+    } else {
+        let mut parts: Vec<Vec<(i32, PathBuf, bool)>> = vec![Vec::new(); ready.len()];
+        std::thread::scope(|s| {
+            for (slot, out) in ready.iter().zip(parts.iter_mut()) {
+                s.spawn(move || {
+                    *out = query_slot(slot);
+                });
+            }
+        });
+        parts.concat()
+    };
+    (hits, any_building, true)
+}
+
+/// Clears ephemeral in-memory warm search caches across all loaded roots.
+pub fn clear_search_caches() {
+    let slots: Vec<Arc<Slot>> = service().lock().as_ref().map(|s| s.slots.clone()).unwrap_or_default();
+    for slot in slots {
+        if let Some(guard) = slot.index.try_read()
+            && let Some(ix) = guard.as_ref()
+        {
+            ix.clear_search_cache();
+        }
+    }
 }
 
 /// (root, state, live entries, bytes in memory) per root.
@@ -785,7 +927,7 @@ pub fn running() -> bool {
 /// [`follow`] for a volume with a change journal: once a second the folders it names are listed
 /// again ([`Index::catch_up`]). When it can't tell (records dropped while the app was suspended,
 /// a reset journal, a flood of changes), the root is walked again.
-fn follow_journal(slot: &Slot, cancel: &AtomicBool) {
+fn follow_journal(slot: Arc<Slot>, cancel: &Arc<AtomicBool>) {
     let mut last_save = Instant::now();
     let mut unreadable = 0;
     while !cancel.load(Ordering::Relaxed) {
@@ -812,14 +954,18 @@ fn follow_journal(slot: &Slot, cancel: &AtomicBool) {
                 }
                 *slot.index.write() = Some(fresh);
                 slot.changed_since_save.store(true, Ordering::Relaxed);
+                spawn_warm_accel(&slot, cancel);
                 unreadable = 0;
             }
         }
         if !slot.changed_since_save.load(Ordering::Relaxed) && last_save.elapsed() > POSITION_EVERY {
-            save(slot);
+            save(&slot);
             last_save = Instant::now();
         } else if last_save.elapsed() > WHOLE_SAVE_EVERY {
-            save(slot);
+            save(&slot);
+            if slot.index.try_read().is_some_and(|g| g.as_ref().is_some_and(|ix| !ix.accel_ready())) {
+                spawn_warm_accel(&slot, cancel);
+            }
             last_save = Instant::now();
         }
     }
@@ -898,6 +1044,7 @@ mod tests {
             ignore: dir.to_path_buf(),
             hold: Mutex::new(Hold::default()),
             progress: Arc::new(AtomicUsize::new(0)),
+            warming: AtomicBool::new(false),
             save_lock: Mutex::new(()),
         })
     }
@@ -1005,6 +1152,7 @@ mod tests {
             save_lock: Mutex::new(()),
             hold: Mutex::new(Hold::default()),
             progress: Arc::new(AtomicUsize::new(0)),
+            warming: AtomicBool::new(false),
         });
         let cancel = Arc::new(AtomicBool::new(false));
         {

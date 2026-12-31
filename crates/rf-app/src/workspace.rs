@@ -38,6 +38,9 @@ mod sidebar_groups_view;
 mod bookmarks_bar;
 #[path = "studio.rs"]
 mod studio;
+#[path = "studio_toolbar_layout.rs"]
+mod studio_toolbar_layout;
+use studio_toolbar_layout::StudioLayout;
 pub(crate) use studio::theme_colors as studio_colors;
 
 /// Payload while a pinned sidebar entry is dragged (reordering).
@@ -168,11 +171,16 @@ fn tab_bar_snap_hit(cursor: (i32, i32), win_rect: [i32; 4], scale: f32, already_
     }
 }
 
+// TitleBar pads its left edge by 12 px. A docked Studio rail has no corner
+// button, and a saved session can add a label between that button and the tabs.
+fn tab_strip_start(corner: bool, session: Option<f32>, gap: f32) -> f32 {
+    let lead = if corner { TITLEBAR_LEAD } else { 0. };
+    12. + lead + session.filter(|w| *w > 0.).map_or(0., |w| w + gap) + gap
+}
+
 /// Target tab index inside a window's tab bar using its actual rendered tab widths.
 /// When `current_ix` is `Some(cur)`, only swaps with an adjacent neighbor once the cursor crosses that neighbor's midpoint (no oscillation).
-fn tab_snap_slot_from_widths(rel_x_logical: f32, widths: &[f32], current_ix: Option<usize>, pinned_count: usize, scroll_x: f32) -> usize {
-    const TAB_GAP: f32 = 4.0;
-    let start_x = 12.0 + TITLEBAR_LEAD + 4.0 + scroll_x;
+fn tab_snap_slot_from_widths(rel_x_logical: f32, widths: &[f32], current_ix: Option<usize>, pinned_count: usize, start_x: f32, gap: f32) -> usize {
     if widths.is_empty() {
         return pinned_count;
     }
@@ -180,7 +188,7 @@ fn tab_snap_slot_from_widths(rel_x_logical: f32, widths: &[f32], current_ix: Opt
     let mut x = start_x;
     for &w in widths {
         lefts.push(x);
-        x += w + TAB_GAP;
+        x += w + gap;
     }
     if let Some(cur) = current_ix {
         let cur = cur.min(widths.len() - 1);
@@ -210,7 +218,7 @@ fn reorder_snapped_tab(snap: &mut SnappedTab, cursor_x: i32, cx: &mut App) {
         ws.update(cx, |ws, cx| {
             let pinned = ws.tabs.iter().take_while(|t| t.pinned).count();
             let scroll_x = f32::from(ws.tab_scroll.offset().x);
-            let slot = tab_snap_slot_from_widths(ws.studio_tab_x(rel_x, cx), &ws.tab_widths, Some(snap.tab_ix), pinned, scroll_x);
+            let slot = tab_snap_slot_from_widths(rel_x, &ws.tab_widths, Some(snap.tab_ix), pinned, ws.tab_start + scroll_x, ws.tab_gap);
             if slot != snap.tab_ix && snap.tab_ix < ws.tabs.len() && slot < ws.tabs.len() {
                 ws.move_tab(snap.tab_ix, slot, w, cx);
                 snap.tab_ix = slot;
@@ -502,7 +510,7 @@ fn show_tab_drag_popup(
                                         let before = ws.tabs.len();
                                         let pinned_cnt = ws.tabs.iter().take_while(|t| t.pinned).count();
                                         let scroll_x = f32::from(ws.tab_scroll.offset().x);
-                                        let want_slot = tab_snap_slot_from_widths(ws.studio_tab_x(rel_x, cx), &ws.tab_widths, None, pinned_cnt, scroll_x);
+                                        let want_slot = tab_snap_slot_from_widths(rel_x, &ws.tab_widths, None, pinned_cnt, ws.tab_start + scroll_x, ws.tab_gap);
                                         ws.open_tab_with(loc_clone, TabReuse::SingletonsOnly, w, cx);
                                         // Snap in at full size: the new-tab grow-from-28px animation looks choppy while dragging across slots.
                                         ws.tab_anim = None;
@@ -897,6 +905,8 @@ pub struct Workspace {
     tabs_vertical: bool,
     /// Last rendered width (logical px) of each tab in `self.tabs`, used for accurate cross-window tab-bar snapping.
     tab_widths: Vec<f32>,
+    tab_start: f32,
+    tab_gap: f32,
     /// True while a tab dragged from another RustyFiles window is hovering over this window's body.
     ext_tab_drag_over: bool,
     tab_strip_w: f32,
@@ -2812,7 +2822,11 @@ impl Workspace {
             preview,
             quick_look: None,
             preview_open: prefs.studio_view || prefs.preview_open,
-            studio: studio::Desk::new(prefs.studio_view),
+            studio: {
+                let mut desk = studio::Desk::new(prefs.studio_view);
+                desk.commands = true;
+                desk
+            },
             preview_no_room: false,
             shelf,
             shelf_open: false,
@@ -2878,6 +2892,8 @@ impl Workspace {
             tab_scrolled_to: None,
             tabs_vertical: false,
             tab_widths: Vec::new(),
+            tab_start: tab_strip_start(true, None, 4.),
+            tab_gap: 4.,
             ext_tab_drag_over: false,
             tab_strip_w: 0.,
             tab_anim: None,
@@ -5577,14 +5593,15 @@ impl Workspace {
         let mut tab_claimed = false;
         let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         // Windows' pictures on the tabs whenever the sidebar shows them, so a tab matches its folder there (issue 1211)
-        let windows_icons = !self.studio_active(cx) && (windows_theme || cx.global::<crate::settings::Settings>().sidebar_windows_icons);
+        let studio = self.studio_active(cx);
+        let windows_icons = studio || windows_theme || cx.global::<crate::settings::Settings>().sidebar_windows_icons;
         // (the tab bar has the keyboard in Tab's round: the tab its Left and Right came to wears a ring)
         let ringed = (cx.global::<crate::settings::Settings>().tab_focus_cycle && self.tabbar_focus.is_focused(window))
             .then(|| self.tabbar_cursor.min(self.tabs.len().saturating_sub(1)));
         // Maximized: the strip above the tabs is theirs (Settings > "Tabs reach the top of the screen"), so the pointer thrown to the top
         // edge lands on a tab, as in browsers. How high that strip is: the row's height less the tab and the 2 px under it.
         let reach_top = window.is_maximized() && cx.global::<crate::settings::Settings>().tabs_reach_top;
-        let row_h = f32::from(theme::titlebar_h());
+        let row_h = f32::from(if studio { theme::TITLEBAR_H } else { theme::titlebar_h() });
         // tabs of folders with the same name: each gets a folder above it that tells them apart (issue 243)
         let hints = tab_hints(&self.tabs.iter().map(|t| t.view().read(cx).location().path().map(Path::to_path_buf)).collect::<Vec<_>>());
         let mut rendered_tab_widths = Vec::with_capacity(self.tabs.len());
@@ -5668,7 +5685,7 @@ impl Workspace {
             };
             rendered_tab_widths.push(tab_w);
             let active = i == self.active;
-            let tab_h = if self.studio_active(cx) { 40. } else if self.tab_lens { 32. } else { 28. };
+            let tab_h = if self.tab_lens { 32. } else { 28. };
             let drag = TabDrag {
                 ix: i,
                 title: shown.clone(),
@@ -5709,11 +5726,12 @@ impl Workspace {
                     .when(self.tab_lens, |d| d.rounded_t(theme::RADIUS))
                     .when(!self.tab_lens, |d| d.rounded(theme::RADIUS).mb(px(2.)))
                     .text_sm()
-                    .when(self.studio_active(cx), |d| d.text_size(px(13.)).mb_0().rounded_none().rounded_t(px(10.))
-                        .when(active, |d| d.border_1().border_b_0().border_color(p.divider).font_weight(FontWeight::SEMIBOLD)))
+                    .when(studio, |d| d.text_size(px(13.)).rounded(px(5.)).relative()
+                        .when(active, |d| d.child(div().absolute().bottom_0().left(px((tab_w - 24.) / 2.))
+                            .w(px(24.)).h(px(3.)).rounded_t(px(2.)).bg(p.accent))))
                     // while the tab moves (tabs open or close beside it, the window is resized) the scene paints the fill itself: the
                     // engine's lens would trail the tab (see glass::LensPhase)
-                    .when(active && (tab_lens.is_none() || crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_TAB) != crate::glass::LensPhase::Rest), |d| d.bg(p.tab_active))
+                    .when(active && (tab_lens.is_none() || crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_TAB) != crate::glass::LensPhase::Rest), |d| d.bg(if studio { p.tile_bg } else { p.tab_active }))
                     .when_some(tab_lens, |d, key| {
                         d.relative().child(crate::glass::lens_probe_shaped(
                             crate::glass::SLOT_TAB,
@@ -6028,8 +6046,11 @@ impl Workspace {
         let label_gap = rems(0.375).to_pixels(window.rem_size());
         let studio = self.studio_active(cx);
         let corner_label = if studio { t!("Kenar çubuğunu göster") } else { t!("Sekme eylemleri") };
-        // Leave room for the Studio rail and its two trailing actions.
-        let tabs_width = self.viewport_w - self.studio_left(cx) - if studio { 76. } else { 0. };
+        // The docked rail starts below the toolbar. Its hide button replaces
+        // the leading corner button, leaving the strip flush with the window.
+        let corner = !(studio && self.sidebar_open && self.studio_rail_fits(vtab_w));
+        let tabs_width = self.viewport_w - if studio { STATUS_CENTER_BUTTON_W } else { 0. }
+            + if corner { 0. } else { TITLEBAR_LEAD };
         let session_label_max_w = titlebar_session_label_max_width(tabs_width, vtab_w, vertical_tabs, control_margin);
         let session_label_width = session_label_name.as_ref().map(|name| {
             let font_size = rems(0.75).to_pixels(window.rem_size());
@@ -6039,6 +6060,8 @@ impl Workspace {
             });
             session_label_natural_width(width, f32::from(label_padding), f32::from(label_gap)).min(session_label_max_w)
         });
+        self.tab_start = tab_strip_start(corner, session_label_width, control_margin);
+        self.tab_gap = control_margin;
         let session_label = (session_label_max_w > 0.).then(|| {
             session_label_name.map(|name| {
                 h_flex()
@@ -6072,17 +6095,17 @@ impl Workspace {
         };
 
         TitleBar::new()
-            .h(if self.studio_active(cx) { px(50.) } else { theme::titlebar_h() })
+            .h(if studio { theme::TITLEBAR_H } else { theme::titlebar_h() })
             .bg(p.titlebar_bg)
             .border_color(gpui_kit::transparent_black())
             .child(
                 h_flex()
                     .h_full()
-                    .w(px(titlebar_content_width(self.viewport_w - self.studio_left(cx), vtab_w)))
+                    .w(px(titlebar_content_width(self.viewport_w, vtab_w)))
                     .min_w_0()
                     .overflow_hidden()
                     .items_end()
-                    .when(self.studio_left(cx) == 0., |d| d.child(
+                    .when(corner, |d| d.child(
                         // sidebar toggle in the corner (Files has the pane button here, no app name)
                         // centered over the Back button below (title bar pads 12 px, the nav row 8 px)
                         h_flex().flex_shrink_0().w(px(TITLEBAR_LEAD)).h_full().items_end().child(
@@ -6122,8 +6145,10 @@ impl Workspace {
                     .children(session_label)
                     .children(tabs)
                     .children(new_tab)
-                    .when(self.studio_active(cx), |d| d.child(div().flex_1())
-                        .child(self.studio_top_actions(p, cx))),
+                    .when(studio, |d| d.child(div().flex_1())
+                        .child(div().flex_shrink_0().mb(px(2.)).occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(crate::status_center::render_button(&self.ops, p, cx)))),
             )
     }
 
@@ -7304,9 +7329,7 @@ impl Workspace {
         f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
         #[cfg(target_os = "windows")]
-        let windows_nav_icon = cx
-            .global::<crate::settings::Settings>()
-            .windows_file_explorer_theme
+        let windows_nav_icon = (self.studio_active(cx) || cx.global::<crate::settings::Settings>().windows_file_explorer_theme)
             .then(|| crate::icons::windows_theme_icon_glyph(icon))
             .flatten()
             .map(|glyph| crate::icons::windows_theme_glyph(glyph, px(16.)));
@@ -7340,7 +7363,15 @@ impl Workspace {
         let studio = self.studio_active(cx);
         let explorer_look = studio || cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let has_settings_button = cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "settings");
-        let chrome = toolbar_chrome(available_width, explorer_look, has_settings_button);
+        let layout = studio.then(|| self.studio_layout(cx));
+        let chrome = if let Some(bar) = layout {
+            ToolbarChrome {
+                compact: available_width < 610., pad_x_px: bar.pad, gap_px: bar.gap,
+                nav_button_px: bar.button, mode_button_px: 24.,
+                omnibar_margin_x_px: 0., omnibar_min_w_px: 0.,
+            }
+        } else { toolbar_chrome(available_width, explorer_look, has_settings_button) };
+        let (before, after) = layout.map(|bar| self.studio_buttons(bar, p, cx)).unwrap_or_default();
         let tab = self.active_tab().read(cx);
         let can_back = tab.can_back(cx);
         let can_fwd = tab.can_forward(cx);
@@ -7368,8 +7399,8 @@ impl Workspace {
         let chip = active_query.filter(|_| !searching).map(|q| {
             h_flex()
                 .id("search-chip")
-                .when(!chrome.compact, |d| d.flex_shrink_0())
-                .when(chrome.compact, |d| d.flex_shrink(1.).min_w(px(44.)))
+                .when(!studio && !chrome.compact, |d| d.flex_shrink_0())
+                .when(studio || chrome.compact, |d| d.flex_shrink(1.).min_w(px(44.)))
                 .max_w(px(220.))
                 .h(px(24.))
                 .pl_2()
@@ -7436,7 +7467,7 @@ impl Workspace {
             .when(!searching, |d| d.aria_description(loc.path().map(|p| p.display().to_string()).unwrap_or_else(|| crate::i18n::td(&loc.title()).to_string())))
             .flex_1()
             .min_w(px(chrome.omnibar_min_w_px))
-            .h(px(if studio { 34. } else if explorer_look { 40. } else { 36. }))
+            .h(px(if studio { 36. } else if explorer_look { 40. } else { 36. }))
             .mx(px(chrome.omnibar_margin_x_px))
             .pl(px(if chrome.compact { 6. } else { 8. }))
             .pr_1()
@@ -7444,7 +7475,7 @@ impl Workspace {
             .items_center()
             .when(explorer_look, |d| d.rounded(theme::RADIUS))
             .when(!explorer_look, |d| d.rounded_full())
-            .bg(if studio { p.sidebar_bg } else if cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(p.content_bg, p.accent, theme::accent_wash_amount(p)) } else { p.content_bg })
+            .bg(if studio { p.content_bg } else if cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(p.content_bg, p.accent, theme::accent_wash_amount(p)) } else { p.content_bg })
             .border_1()
             .border_color(if focused { p.accent } else { p.border })
             .relative()
@@ -7478,7 +7509,7 @@ impl Workspace {
             .child(div().flex_1().min_w_0().overflow_hidden().child(field))
             .children(suggestions)
             .children(chip)
-            .when(!chrome.compact, |d| d.child(div().w(px(1.)).h(px(18.)).mx_1().bg(p.divider)))
+            .when(!studio && !chrome.compact, |d| d.child(div().w(px(1.)).h(px(18.)).mx_1().bg(p.divider)))
             // (issue 736: while searching, the globe widens the scope to every indexed drive —
             // the scope a search on Home already has; the chip of a live everywhere-search is the same thing)
             .when(searching, |d| {
@@ -7496,11 +7527,9 @@ impl Workspace {
                     this.toggle_command_palette(window, cx)
                 }))
             })
-            .when((!studio || self.viewport_w < 800.) && (!chrome.compact || !searching), |d| {
+            .when(!studio && (!chrome.compact || !searching), |d| {
                 d.child(mode_btn("omni-search", L::Search, searching, "Ara  (Ctrl+F)", cx, |this, window, cx| this.enter_search(window, cx)))
             })
-            .when(studio, |d| d.child(mode_btn("omni-refresh", L::RotateCw, false, "Yenile", cx,
-                |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx)))))
             .on_click(cx.listener(|this, _, window, cx| {
                 if !this.editing_address && !this.search_mode {
                     this.begin_address_edit(window, cx);
@@ -7511,11 +7540,11 @@ impl Workspace {
         h_flex()
             .w_full()
             .min_w_0()
-            .h(px(if studio { 54. } else { theme::address_row_h(explorer_look) })).flex_shrink_0()
+            .h(px(if studio { 48. } else { theme::address_row_h(explorer_look) })).flex_shrink_0()
             .when(explorer_look, |d| d.bg(p.address_bg))
             .px(px(chrome.pad_x_px))
-            .gap(px(if studio { 2. } else { chrome.gap_px }))
-            .when(studio, |d| d.bg(p.content_bg).border_t_1().border_color(p.divider).pl(px(15.)))
+            .gap(px(chrome.gap_px))
+            .when(studio, |d| d.bg(p.titlebar_bg).border_b_1().border_color(p.divider))
             .items_center()
             .child(
                 div()
@@ -7530,14 +7559,15 @@ impl Workspace {
                     .child(self.nav_button("fwd", L::ArrowRight, nav_px, can_fwd, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx)))),
             )
             .child(self.nav_button("up", L::ArrowUp, nav_px, can_up, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.up(cx))))
-            .when(!studio, |d| d.child(self.nav_button("refresh", L::RotateCw, nav_px, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx)))))
+            .child(self.nav_button("refresh", L::RotateCw, nav_px, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
+            .children(before)
             .child(omnibar)
-            .when(studio, |d| d.child(self.studio_navigation(p, cx)))
+            .children(after)
             .when(!studio, |d| d.child(crate::status_center::render_button(&self.ops, p, cx)))
             // Settings as a button of its own (in place of the sidebar's row, when asked for): beside the Status Center, in the row
             // that every page has. On the command bar it was gone wherever the bar is not drawn (Home, the Recycle Bin, Settings
             // itself) and with the bar switched off, and the sidebar's row was gone too (issue 399).
-            .when(has_settings_button, |d| {
+            .when(layout.map_or(has_settings_button, |bar| bar.settings), |d| {
                 // (a middle click opens it in a tab of its own, as the sidebar's row and a folder do: issue 1286)
                 d.child(
                     div()
@@ -8180,10 +8210,11 @@ impl Workspace {
 
     fn render_breadcrumb(&mut self, loc: &Location, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let drop_bg = p.selection;
+        let studio = self.studio_active(cx);
         // (the row fills the box; its own width, measured as it is laid out, is the room the segments have)
         let room = self.crumb_room.clone();
         let mut row = h_flex().flex_1().min_w_0().relative().gap_0p5().items_center().text_sm()
-            .when(self.studio_active(cx), |d| d.text_size(px(12.5))).overflow_hidden().child(
+            .when(studio, |d| d.text_size(px(12.5))).overflow_hidden().child(
             canvas(
                 move |bounds, window, _| {
                     let w = f32::from(bounds.size.width);
@@ -8211,6 +8242,8 @@ impl Workspace {
                 crumbs
             }
             Location::DiskUsage(path) => vec![(crate::disk_usage::title(path), loc.clone())],
+            Location::Home if studio && self.active_tab().read(cx).studio_recent() => vec![(t!("Son kullanılanlar").to_string(), loc.clone())],
+            Location::Tag(id) if studio && Some(*id) == crate::tags::favorites(cx) => vec![(t!("Favoriler").to_string(), loc.clone())],
             // the tag's own name, as the tab says it ("Tag: Red"), not the bare word (a Discord report: the address bar said "Tag")
             Location::Tag(_) => vec![(self.active_tab().read(cx).title(cx), loc.clone())],
             other => vec![(crate::i18n::td(&other.title()), other.clone())],
@@ -8221,7 +8254,7 @@ impl Workspace {
         // was cut (issue 895).
         let measured = self.crumb_room.get();
         let budget = if measured > 0. { measured } else { self.viewport_w - 260. - 4. * 36. - 9. * 36. - 90. };
-        let sm = px(f32::from(window.rem_size()) * 0.875);
+        let sm = if studio { px(12.5) } else { px(f32::from(window.rem_size()) * 0.875) };
         let font = window.text_style().font();
         let ts = window.text_system();
         let est = |l: &str| {
@@ -8230,9 +8263,22 @@ impl Workspace {
         };
         let mut crumbs = crumbs;
         let mut hidden: Option<Location> = None;
-        while crumbs.len() > 2 && crumbs.iter().map(|(l, _)| est(l)).sum::<f32>() + 60. > budget {
+        // Studio needs space for the leading folder, a possible ellipsis,
+        // the final chevron and the editable area after the current folder.
+        let occupied = |crumbs: &[(String, Location)]| {
+            let fixed = if studio { 96. + 4. * crumbs.len() as f32 } else { 60. };
+            fixed + crumbs.iter().map(|(l, _)| est(l)).sum::<f32>()
+        };
+        while crumbs.len() > 2 && occupied(&crumbs) > budget {
             let (_, loc) = crumbs.remove(1);
             hidden = Some(loc);
+        }
+        // At snap widths even drive + ellipsis can crowd the current folder
+        // out entirely. Keep the leaf and a clickable area for editing.
+        let leaf_only = studio && (budget < 200. || (crumbs.len() == 2 && occupied(&crumbs) > budget));
+        if leaf_only && crumbs.len() > 1 {
+            crumbs.drain(..crumbs.len() - 1);
+            hidden = None;
         }
         let n = crumbs.len();
         let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
@@ -8247,7 +8293,9 @@ impl Workspace {
             .px_1()
             .rounded(theme::RADIUS_SM)
             .hover(|s| s.bg(p.hover))
-            .child(if windows_theme {
+            .child(if studio && loc.path().is_some() {
+                Icon::new(L::FolderOpen).size(px(15.)).text_color(p.text_secondary).into_any_element()
+            } else if windows_theme {
                 crate::icons::windows_home_icon(px(14.))
             } else {
                 Icon::new(L::House).size(px(14.)).text_color(p.text_secondary).into_any_element()
@@ -8256,7 +8304,7 @@ impl Workspace {
                 cx.stop_propagation();
                 this.navigate(Location::Home, window, cx);
             }));
-        row = row.child(home_icon);
+        if !leaf_only { row = row.child(home_icon); }
         let chevron = |id: (&'static str, usize), dir: Option<PathBuf>, p: &Palette, cx: &mut Context<Self>| {
             div()
                 .id(id)
@@ -8306,7 +8354,7 @@ impl Workspace {
                     );
                 }
             }
-            row = row.child(chevron(("crumb-chev", i), prev_dir.clone(), p, cx));
+            if !leaf_only { row = row.child(chevron(("crumb-chev", i), prev_dir.clone(), p, cx)); }
             prev_dir = target.path().map(Path::to_path_buf);
             let last = i + 1 == n;
             row = row.child(
@@ -8321,6 +8369,7 @@ impl Workspace {
                     .rounded(theme::RADIUS_SM)
                     .whitespace_nowrap()
                     .when(last, |d| d.font_weight(FontWeight::MEDIUM))
+                    .when(studio && last, |d| d.min_w_0().overflow_hidden().text_ellipsis().mr(px(8.)))
                     .when(!last, |d| d.text_color(p.text_secondary))
                     .hover(|s| s.bg(p.hover).text_color(p.text))
                     .child(crate::rtl::display_text(&label))
@@ -8365,7 +8414,7 @@ impl Workspace {
                     })),
             );
         }
-        if let Some(d) = last_dir {
+        if let Some(d) = last_dir.filter(|_| !leaf_only) {
             row = row.child(chevron(("crumb-chev", 999), Some(d), p, cx));
         }
         row
@@ -8656,7 +8705,6 @@ impl Workspace {
         let windows_home = windows_icons && matches!(&target, Location::Home);
         let recycle_icon_watch = windows_icons && matches!(&target, Location::RecycleBin);
         let tag = target3.path().filter(|p| p.parent().is_some()).and_then(|p| crate::tags::first_color(p, cx));
-        let tint = tag.filter(|_| studio);
         let shell_icon = if windows_icons {
             let icon_px = if rail { 18 } else { 16 };
             match &target {
@@ -8682,13 +8730,13 @@ impl Workspace {
                     })
                 }
             }
-        } else if studio && tint.is_none() && shell_icon.is_some() {
+        } else if studio && shell_icon.is_some() {
             // Studio uses the User folders artwork even for redirected folders. An explicit pin icon still wins.
             self.images.update(cx, |images, cx| {
                 target.path().filter(|_| pin_indicator).and_then(|path| images.custom_folder_icon_ui(path, 16, cx))
                     .or_else(|| shell_icon.and_then(|name| images.shell_icon_ui(name, 16, cx)))
             })
-        } else if tint.is_none() && themed.is_none() && theme_names == crate::icon_theme::FOLDER_NAMES {
+        } else if themed.is_none() && theme_names == crate::icon_theme::FOLDER_NAMES {
             let icon_px = if rail { 18 } else { 16 };
             target.path().and_then(|path| {
                 self.images.update(cx, |images, cx| images.custom_folder_icon_ui(path, icon_px, cx))
@@ -8748,10 +8796,10 @@ impl Workspace {
                         None => match shell_icon {
                             Some(image) => img(image).size(px(icon_px)).into_any_element(),
                             None if windows_home => crate::icons::windows_home_icon(px(icon_px)),
-                            None => Icon::new(icon).size(px(icon_px)).text_color(tint.unwrap_or(icon_color)).into_any_element(),
+                            None => Icon::new(icon).size(px(icon_px)).text_color(icon_color).into_any_element(),
                         },
                     })
-                    .when_some(tag.filter(|_| !studio), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg)))
+                    .when_some(tag, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg)))
                     .when_some(letter, |d, l| {
                         d.child(
                             div()
@@ -11553,8 +11601,7 @@ impl Render for Workspace {
             tab_claimed: self.tab_lens_claimed,
             plus_claimed: self.plus_lens_claimed,
         };
-        let toolbar = self.render_toolbar((self.viewport_w - self.studio_left(cx) - vtab_w).max(0.), &p, window, cx);
-        let studio_header = studio_on.then(|| self.studio_header(self.viewport_w - self.studio_left(cx) - vtab_w, &p, cx));
+        let toolbar = self.render_toolbar((self.viewport_w - vtab_w).max(0.), &p, window, cx);
         let studio_inspector = studio_on && self.studio_inspector_visible(cx);
         let studio_side = studio_inspector.then(||self.studio_sidebar(&p,cx));
         let studio_compare=if studio_inspector {self.studio_compare(window,&p,cx)} else {None};
@@ -11573,7 +11620,7 @@ impl Render for Workspace {
         };
         let show_commandbar = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin)
             || (on_home && matches!(self.active_tab().read(cx).location(), Location::Home));
-        let commandbar = (show_commandbar && if studio_on { self.studio.commands || matches!(self.active_tab().read(cx).location(), Location::RecycleBin) } else { show_toolbar }).then(|| self.render_commandbar(&p, window, cx).into_any_element());
+        let commandbar = (show_commandbar && if studio_on { matches!(self.active_tab().read(cx).location(), Location::RecycleBin) } else { show_toolbar }).then(|| self.render_commandbar(&p, window, cx).into_any_element());
         // (Settings › "The command bar over the list only" keeps it over the list in the Windows look too, clear of the sidebar)
         let over_list = cx.global::<crate::settings::Settings>().commandbar_over_list;
         let (top_commandbar, content_commandbar) = if windows_theme && !over_list { (commandbar, None) } else { (None, commandbar) };
@@ -11812,7 +11859,7 @@ impl Render for Workspace {
         });
         // Taskbar title follows the active folder. With a plain hyphen, as Windows' own titles have ("Downloads - File Explorer");
         // the em dash was the odd one out on the taskbar and in Alt+Tab (discussion 861).
-        let title = format!("{} - rustyfiles", self.active_tab().read(cx).title(cx));
+        let title = format!("{} - {}", self.active_tab().read(cx).title(cx), crate::brand::APP_NAME);
         if title != self.last_title {
             window.set_window_title(&title);
             self.last_title = title;
@@ -12459,6 +12506,7 @@ impl Render for Workspace {
                         let w = f32::from(e.event.position.x - e.bounds.left());
                         this.set_pane_width(true, w, cx);
                     }))
+                    .children(studio_rail)
                     .children(sidebar.map(|s| {
                         div()
                             .id("sidebar-slot")
@@ -12638,13 +12686,9 @@ impl Render for Workspace {
                     .child(titlebar)
                     .child(toolbar)
                     .children(bookmarks_bar)
-                    .children(studio_header)
                     .children(top_commandbar)
                     .child(content_area)
                     .when(!windows_theme && !compact, |d| d.child(div().h(px(8.))));
-                let right = if let Some(rail) = studio_rail {
-                    h_flex().flex_1().min_h_0().min_w_0().items_stretch().child(rail).child(right).into_any_element()
-                } else { right.into_any_element() };
                 match vertical_rail {
                     Some(rail) => h_flex()
                         .flex_1()
@@ -13832,7 +13876,7 @@ mod picker_single_pane_tests {
 
     #[test]
     fn tab_bar_snap_hit_and_slot_cover_enter_hysteresis_and_pinned() {
-        use super::{TITLEBAR_LEAD, tab_bar_snap_hit, tab_snap_slot_from_widths};
+        use super::{TITLEBAR_LEAD, tab_bar_snap_hit, tab_snap_slot_from_widths, tab_strip_start};
 
         let r = [100, 50, 900, 650];
         // Entering: inside top 44px band hits, below it does not.
@@ -13844,10 +13888,19 @@ mod picker_single_pane_tests {
         // Slot stays after pinned tabs and uses real tab midpoints without oscillating.
         let base = 12.0 + TITLEBAR_LEAD + 4.0;
         let ws = [36.0, 36.0, 140.0, 80.0];
-        assert_eq!(tab_snap_slot_from_widths(base + 10.0, &ws, None, 2, 0.0), 2);
+        assert_eq!(tab_strip_start(true, None, 4.), base);
+        assert_eq!(tab_snap_slot_from_widths(base + 10.0, &ws, None, 2, base, 4.), 2);
         // Currently at index 2 (140px); neighbor 3 (80px) starts at base + 36+4 + 36+4 + 140+4 = base + 224, midpoint = base + 264.
-        assert_eq!(tab_snap_slot_from_widths(base + 250.0, &ws, Some(2), 2, 0.0), 2);
-        assert_eq!(tab_snap_slot_from_widths(base + 270.0, &ws, Some(2), 2, 0.0), 3);
+        assert_eq!(tab_snap_slot_from_widths(base + 250.0, &ws, Some(2), 2, base, 4.), 2);
+        assert_eq!(tab_snap_slot_from_widths(base + 270.0, &ws, Some(2), 2, base, 4.), 3);
+        // The rail starts below the strip. Only the session label moves the
+        // first tab to the right, and a scrolled strip moves it back left.
+        assert_eq!(tab_strip_start(false, None, 4.), 16.);
+        let start = tab_strip_start(false, Some(100.), 5.) - 40.;
+        assert_eq!(start, 82.);
+        assert_eq!(tab_snap_slot_from_widths(136., &[100., 100.], None, 0, start, 5.), 1);
+        assert_eq!(tab_snap_slot_from_widths(236., &[100., 100.], Some(0), 0, start, 5.), 0);
+        assert_eq!(tab_snap_slot_from_widths(238., &[100., 100.], Some(0), 0, start, 5.), 1);
     }
 
     #[test]

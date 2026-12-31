@@ -370,9 +370,15 @@ mod tests {
         // the open verb lost while the explore verb is ours: written again whole (issue 97)
         let _ = base.remove_tree(r"Folder\shell\open\command");
         assert!(!is_enabled(&root));
-        assert!(heal(&std::env::current_exe().unwrap().display().to_string(), &root));
+        // The test runner need not live in a directory named rustyfiles.
+        // Give the repair a real file with the installed executable identity.
+        let fixture = std::env::temp_dir().join(format!("rustyfiles-repair-{}.exe", std::process::id()));
+        std::fs::copy(std::env::current_exe().unwrap(), &fixture).unwrap();
+        assert!(heal(&fixture.display().to_string(), &root));
+        assert_eq!(registered_exe(&root).as_ref(), Some(&fixture));
         assert!(is_enabled(&root));
         disable(&root).unwrap();
+        std::fs::remove_file(&fixture).unwrap();
         assert!(!is_enabled(&root));
         assert_eq!(verb_command(&root, &format!(r"{RECYCLE_BIN_CLSID}\shell\open")), None);
         assert_eq!(verb_command(&root, &format!(r"{THIS_PC_CLSID}\shell\open")), None);

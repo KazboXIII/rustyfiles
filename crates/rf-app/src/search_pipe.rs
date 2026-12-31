@@ -20,7 +20,8 @@
 //! the user has typed something into the dock's search.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const REQUEST: &str = "\u{1}qs-files";
 const REPLY: &str = "\u{1}qs-files-reply";
@@ -287,11 +288,31 @@ pub fn watch_idle(cx: &mut gpui_kit::App) {
 
 /// The newest request seen (a request older than this is not worth searching for).
 static NEWEST: AtomicU64 = AtomicU64::new(0);
+/// Cancels the previously running dock search as soon as a newer request arrives.
+static ACTIVE_CANCEL: parking_lot::Mutex<Option<(u64, Arc<AtomicBool>)>> = parking_lot::Mutex::new(None);
 
 /// Whether a request is overtaken: a newer one has been seen. Remembers this one as seen.
 pub fn overtaken(id: u64) -> bool {
     let newest = NEWEST.fetch_max(id, Ordering::Relaxed);
     newest > id
+}
+
+/// Registers `id` as the active dock search and cancels any older in-flight search.
+/// Returns `None` if a newer request has already been seen.
+fn begin_request(id: u64) -> Option<Arc<AtomicBool>> {
+    if overtaken(id) {
+        return None;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut active = ACTIVE_CANCEL.lock();
+    if let Some((prev_id, prev_cancel)) = active.as_ref() {
+        if *prev_id > id {
+            return None;
+        }
+        prev_cancel.store(true, Ordering::Relaxed);
+    }
+    *active = Some((id, cancel.clone()));
+    Some(cancel)
 }
 
 /// The main app's answer to a request message; true when `msg` was one (and so must not be treated as a launch argument). The
@@ -301,18 +322,24 @@ pub fn handle_request(msg: &str, index_on: bool) -> bool {
         return false;
     }
     let Some(req) = decode_request(msg) else { return true };
-    if req.query.trim().is_empty() || overtaken(req.id) {
+    if req.query.trim().is_empty() {
         return true;
     }
+    let Some(cancel) = begin_request(req.id) else {
+        return true;
+    };
     touch();
     std::thread::Builder::new()
         .name("rf-dock-files".into())
         .spawn(move || {
             // overtaken while waiting for the thread: the dock has asked again and wants that answer
-            if overtaken(req.id) {
+            if cancel.load(Ordering::Relaxed) || overtaken(req.id) {
                 return;
             }
-            let found = crate::quick_search::search_files(&req.query, index_on);
+            let found = crate::quick_search::search_files_cancellable(&req.query, index_on, &cancel);
+            if cancel.load(Ordering::Relaxed) || overtaken(req.id) {
+                return;
+            }
             let index = if found.index_off {
                 Index::Off
             } else if found.index_building {

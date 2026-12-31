@@ -20,6 +20,7 @@ pub(super) struct Desk {
     phone: phone::PhonePanel,
     selected: Option<(PathBuf,i64,u64)>,
     picture: Option<Proof>,
+    folder_measure: Option<inspector::FolderMeasure>,
     loading: bool,
     reference: Option<(PathBuf,Proof)>,
     comparison: bool,
@@ -167,10 +168,11 @@ fn proof(path:&Path)->Option<Proof>{
     let ext=path.extension()?.to_str()?.to_lowercase();
     let b=if matches!(ext.as_str(),"max"|"ma"|"mb"|"blend"|"fbx"|"usdc"|"usd"|"usda"|"c4d"){
         thumbs::creative_picture(path,1024).or_else(||thumbs::get_image(path,1024,Kind::ThumbnailOnly).ok())?
+    }else if rf_win::pane_picture::handles(path) || matches!(ext.as_str(), "heic"|"heif"|"avif") {
+        // Decode the upright frame first. The Windows codec for a phone photo may be optional.
+        rf_win::pane_picture::decode(path, 1536).or_else(|_| thumbs::get_image(path, 1024, Kind::Thumbnail)).ok()?
     }else if render_file(path)||matches!(ext.as_str(),"psd"|"psb"|"pdf"|"ai"|"svg"|"kra"|"glb"|"eps"){
-        if rf_win::pane_picture::handles(path) {
-            rf_win::pane_picture::decode(path, 1536).or_else(|_| thumbs::get_image(path, 1024, Kind::Thumbnail)).ok()?
-        } else { thumbs::get_image(path,1024,Kind::Thumbnail).ok()? }
+        thumbs::get_image(path,1024,Kind::Thumbnail).ok()?
     }else{return None};
     Some(Proof{dimensions:crate::ctx_menu::canvas_size(path),colors:palette(&b),image:crate::image_cache::to_render_image(&b)?})
 }
@@ -385,7 +387,8 @@ impl Workspace{
         groups.sort_by_key(|(name,items)|(current_id.is_none_or(|k|!items.contains(&k)),name.clone()));
         let groups:Vec<_>=groups.into_iter().take(60).map(|(name,items)|(name,items.into_iter().filter_map(|ix|v.path_of(ix)).collect::<Vec<_>>())).collect();
         let panel=self.studio.panel;
-        self.update_proof(target.as_ref().filter(|(_,e)|!e.is_dir()&&!e.is_cloud_placeholder()&&panel==0)
+        self.update_folder_measure(target.as_ref().filter(|(_, e)| panel == 0 && e.is_dir()), cx);
+        self.update_proof(target.as_ref().filter(|(_,e)|!e.is_dir()&&!e.is_cloud_placeholder()&&panel==0&&!self.pending_home_file(e,cx))
             .map(|(path,e)|(path.clone(),e.modified_ms,e.size)),cx);
         let width = self.studio_width();
         let pad = (self.viewport_w * 0.0145).clamp(15., 24.);

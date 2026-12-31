@@ -436,6 +436,8 @@ struct Usage {
     loaded: bool,
     /// The dates of the two files when they were read: a file that another rustyfiles process has written since is read again.
     stamps: [Option<SystemTime>; 2],
+    /// Throttles repeated metadata stats within a single keystroke (`search_local` + `search_files` + `merge`).
+    last_checked: Option<Instant>,
 }
 
 static USAGE: std::sync::LazyLock<Mutex<Usage>> = std::sync::LazyLock::new(|| Mutex::new(Usage::default()));
@@ -451,7 +453,9 @@ fn now_secs() -> u64 {
 /// Reads the use counts from the file again at the next search. The dock calls it when its panel opens: the main app writes the same
 /// file, and a process that loaded it once would otherwise rank by what it saw at its own start.
 pub(crate) fn reload_usage() {
-    USAGE.lock().unwrap().loaded = false;
+    let mut u = USAGE.lock().unwrap();
+    u.loaded = false;
+    u.last_checked = None;
 }
 
 fn file_stamp(path: Option<PathBuf>) -> Option<SystemTime> {
@@ -460,20 +464,24 @@ fn file_stamp(path: Option<PathBuf>) -> Option<SystemTime> {
 
 /// The use counts and the picks, read from their files when they were not read yet or when a file's date is not the one they were
 /// read at: the dock and the main app are two processes that both write them (a choice made in the dock's Start must count in the
-/// main app's file search at the next keystroke, not at the next start). Two looks at a file's date for every search.
+/// main app's file search at the next keystroke, not at the next start).
 fn with_store<R>(f: impl FnOnce(&mut Usage) -> R) -> R {
     let mut u = USAGE.lock().unwrap();
-    let stamps = [file_stamp(usage_path()), file_stamp(picks_path())];
-    if !u.loaded || u.stamps != stamps {
-        u.loaded = true;
-        u.stamps = stamps;
-        u.map.clear();
-        if let Some(text) = usage_path().and_then(|p| std::fs::read(p).ok()) {
-            // entry by entry: one this version can't read does not cost the others
-            let raw: HashMap<String, serde_json::Value> = serde_json::from_slice(&text).unwrap_or_default();
-            u.map = raw.into_iter().filter_map(|(k, v)| serde_json::from_value(v).ok().map(|u| (k, u))).collect();
+    let check_disk = !u.loaded || u.last_checked.is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+    if check_disk {
+        u.last_checked = Some(Instant::now());
+        let stamps = [file_stamp(usage_path()), file_stamp(picks_path())];
+        if !u.loaded || u.stamps != stamps {
+            u.loaded = true;
+            u.stamps = stamps;
+            u.map.clear();
+            if let Some(text) = usage_path().and_then(|p| std::fs::read(p).ok()) {
+                // entry by entry: one this version can't read does not cost the others
+                let raw: HashMap<String, serde_json::Value> = serde_json::from_slice(&text).unwrap_or_default();
+                u.map = raw.into_iter().filter_map(|(k, v)| serde_json::from_value(v).ok().map(|u| (k, u))).collect();
+            }
+            u.picks = picks_path().and_then(|p| std::fs::read(p).ok()).map(|text| parse_picks(&text)).unwrap_or_default();
         }
-        u.picks = picks_path().and_then(|p| std::fs::read(p).ok()).map(|text| parse_picks(&text)).unwrap_or_default();
     }
     f(&mut u)
 }
@@ -684,6 +692,10 @@ pub(crate) fn remember_pick(query: &str, target: &Target) {
 /// choice made for it; `None` all of them, the use counts and the choices, so the recent list is empty and nothing typed is kept.
 /// Only the memory: no file the items stand for is touched.
 pub(crate) fn forget(key: Option<&str>) {
+    if key.is_none() {
+        #[cfg(windows)]
+        rf_win::indexer::clear_search_caches();
+    }
     let (usage, picks) = with_store(|u| {
         forget_in(&mut u.map, &mut u.picks, key);
         (serde_json::to_vec(&u.map).ok(), serde_json::to_vec(&u.picks).ok())
@@ -737,11 +749,46 @@ pub fn score(name: &str, q: &str) -> Option<i32> {
 /// `score`, and for app names also the initials of their words ("vsc" → Visual Studio Code;
 /// for page titles and file names that matched too much by chance).
 pub(crate) fn score_with(name: &str, q: &str, initials: bool) -> Option<i32> {
-    score_folded(&fold(name), q, initials)
+    score_folded_with_raw(&fold(name), Some(name), q, initials)
 }
 
 /// [`score_with`] for a name that is folded already (a list of many names folds them once and compares at every keystroke).
 pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
+    score_folded_with_raw(n, None, q, initials)
+}
+
+#[inline]
+fn is_word_start_at(folded: &str, raw: Option<&str>, i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    if !folded[..i].chars().next_back().is_some_and(char::is_alphanumeric) {
+        return true;
+    }
+    if let Some(r) = raw
+        && r.is_ascii()
+        && folded.is_ascii()
+        && i < r.len()
+    {
+        let rb = r.as_bytes();
+        let p = rb[i - 1];
+        let c = rb[i];
+        if p.is_ascii_lowercase() && c.is_ascii_uppercase() {
+            return true;
+        }
+        if p.is_ascii_uppercase() && c.is_ascii_uppercase() && rb.get(i + 1).is_some_and(u8::is_ascii_lowercase) {
+            return true;
+        }
+        if p.is_ascii_digit() != c.is_ascii_digit() && p.is_ascii_alphanumeric() && c.is_ascii_alphanumeric() {
+            return true;
+        }
+    }
+    false
+}
+
+/// [`score_folded`] with optional original-case `raw` for camelCase boundary detection plus
+/// T3/Recall-inspired multi-token ranking.
+fn score_folded_with_raw(n: &str, raw: Option<&str>, q: &str, initials: bool) -> Option<i32> {
     if q.is_empty() {
         return Some(0);
     }
@@ -750,11 +797,13 @@ pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
         return Some(1000);
     }
     if n.starts_with(q) {
+        let rest = &n[q.len()..];
+        if rest.starts_with('.') && rest.len() > 1 && !rest[1..].contains('.') {
+            return Some(850 + short);
+        }
         return Some(800 + short);
     }
-    let is_start = |i: usize| i == 0 || !n[..i].chars().last().is_some_and(char::is_alphanumeric);
-    if let Some(i) = n.match_indices(q).map(|(i, _)| i).find(|&i| is_start(i)) {
-        let _ = i;
+    if let Some(_i) = n.match_indices(q).map(|(i, _)| i).find(|&i| is_word_start_at(n, raw, i)) {
         return Some(600 + short);
     }
     if let Some(i) = n.find(q) {
@@ -762,16 +811,52 @@ pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
     }
     if initials {
         // initials: each query letter starts a word, in order
-        let starts: Vec<char> = n.char_indices().filter(|(i, _)| is_start(*i)).map(|(_, c)| c).collect();
+        let starts: Vec<char> = n.char_indices().filter(|(i, _)| is_word_start_at(n, raw, *i)).map(|(_, c)| c).collect();
         let mut it = starts.iter();
         if q.chars().all(|qc| it.any(|&c| c == qc)) && q.chars().count() >= 2 {
             return Some(300 + short / 2);
         }
     }
-    // A query typed with spaces still finds a name written as one word. Issue 2395.
-    // The spaces go out of the query and the name loses its separators. The match
-    // must start where a word of the name starts so it stays below every older match.
+    // Multi-token and spaced-word matching: stays below `initials` (`< 300`).
     if q.chars().any(char::is_whitespace) {
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        if tokens.len() >= 2 {
+            let mut all_word_starts = true;
+            let mut in_order = true;
+            let mut prev_pos = 0usize;
+            let mut ok = true;
+            for (ti, tok) in tokens.iter().enumerate() {
+                if let Some(pos) = n.match_indices(tok).map(|(i, _)| i).find(|&i| is_word_start_at(n, raw, i)) {
+                    if ti > 0 && pos < prev_pos {
+                        in_order = false;
+                    }
+                    prev_pos = pos;
+                } else if tok.chars().count() >= 4
+                    && let Some(pos) = n.find(tok)
+                {
+                    all_word_starts = false;
+                    if ti > 0 && pos < prev_pos {
+                        in_order = false;
+                    }
+                    prev_pos = pos;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let base = match (all_word_starts, in_order) {
+                    (true, true) => 260,
+                    (true, false) => 240,
+                    (false, true) => 225,
+                    (false, false) => 215,
+                };
+                return Some((base + short / 2).min(295));
+            }
+        }
+        // A query typed with spaces still finds a name written as one word. Issue 2395.
+        // The spaces go out of the query and the name loses its separators. The match
+        // must start where a word of the name starts so it stays below every older match.
         let want: Vec<char> = q.chars().filter(|c| !c.is_whitespace()).collect();
         if want.len() >= 2 {
             let mut flat: Vec<char> = Vec::new();
@@ -976,6 +1061,22 @@ fn direct_file_path(query: &str) -> Option<Item> {
 
 /// Searches every source for `query` (blocks: run off the UI thread).
 fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, show_recent: bool) -> Found {
+    search_cancellable(query, engine, with_bookmarks, index_on, show_recent, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// Cancellable [`search`]: aborts cleanly between stages and inside the file index when a newer
+/// keystroke overtakes this query.
+fn search_cancellable(
+    query: &str,
+    engine: WebSearch,
+    with_bookmarks: bool,
+    index_on: bool,
+    show_recent: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Found {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Found { items: Vec::new(), index_building: false, index_off: false };
+    }
     if let Some(url) = direct_web_url(query) {
         let item = Item { title: url.clone(), detail: t!("Tarayıcıda aç").to_string(), target: Target::Url { url }, section: Section::Web, score: 0 };
         return Found { items: vec![item], index_building: false, index_off: false };
@@ -988,7 +1089,13 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
         return Found { items: if show_recent { recent() } else { Vec::new() }, index_building: false, index_off: false };
     }
     let local = search_local(query, engine, with_bookmarks);
-    let mut files = search_files(query, index_on);
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Found { items: Vec::new(), index_building: false, index_off: false };
+    }
+    let mut files = search_files_cancellable(query, index_on, cancel);
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Found { items: Vec::new(), index_building: false, index_off: false };
+    }
     let answer = crate::calc::answer(query);
     // the "*" of a multiplication is not a wildcard: what the index matched with it is noise
     if answer.is_some() && query.contains('*') {
@@ -1035,6 +1142,59 @@ fn recycle_bin_item(q: &str, lift: &impl Fn(&Target) -> i32) -> Option<Item> {
     Some(Item { score: s + lift(&target), title: title.to_string(), detail: t!("Klasör").to_string(), section: Section::Apps, target })
 }
 
+/// Pre-folded app names/stems cached per `Arc<Vec<App>>` snapshot so keystrokes skip re-folding.
+fn folded_apps(listed: &Arc<Vec<rf_win::apps::App>>) -> Arc<Vec<(String, Option<(String, String)>)>> {
+    type Folded = Vec<(String, Option<(String, String)>)>;
+    static CACHE: Mutex<Option<(std::sync::Weak<Vec<rf_win::apps::App>>, Arc<Folded>)>> = Mutex::new(None);
+    // A Weak keeps the allocation identity unique across list refreshes.
+    let key = Arc::downgrade(listed);
+    if let Some((k, v)) = CACHE.lock().unwrap().as_ref()
+        && k.ptr_eq(&key)
+    {
+        return v.clone();
+    }
+    let built: Arc<Folded> = Arc::new(
+        listed
+            .iter()
+            .map(|app| {
+                let folded_name = fold(&app.name);
+                let stem = crate::run_names::app_file_stem(&app.id).map(|s| {
+                    let fs = fold(&s);
+                    (s, fs)
+                });
+                (folded_name, stem)
+            })
+            .collect(),
+    );
+    *CACHE.lock().unwrap() = Some((key, built.clone()));
+    built
+}
+
+/// Pre-folded bookmark names/hosts cached per `Arc<Vec<Bookmark>>` snapshot.
+fn folded_bookmarks(listed: &Arc<Vec<Bookmark>>) -> Arc<Vec<(String, String, String)>> {
+    type Folded = Vec<(String, String, String)>;
+    static CACHE: Mutex<Option<(std::sync::Weak<Vec<Bookmark>>, Arc<Folded>)>> = Mutex::new(None);
+    let key = Arc::downgrade(listed);
+    if let Some((k, v)) = CACHE.lock().unwrap().as_ref()
+        && k.ptr_eq(&key)
+    {
+        return v.clone();
+    }
+    let built: Arc<Folded> = Arc::new(
+        listed
+            .iter()
+            .map(|bm| {
+                let host = bm.url.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").trim_start_matches("www.").to_string();
+                let fn_name = fold(&bm.name);
+                let fn_host = fold(&host);
+                (fn_name, host, fn_host)
+            })
+            .collect(),
+    );
+    *CACHE.lock().unwrap() = Some((key, built.clone()));
+    built
+}
+
 /// The sources that need no file index and answer at once: installed apps, bookmarks (when asked for) and the web search, in that
 /// order. The dock's search shows these on every keystroke and the files when they arrive. `query` must not be blank.
 pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool) -> Vec<Item> {
@@ -1044,12 +1204,14 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
     // apps: by their display name, and by the file name of their program (`cmd` finds "Komut İstemi"; see `run_names.rs`). A match on
     // the program's name ranks a little below the same kind of match on the display name.
     let listed = apps();
+    let prefolded_apps = folded_apps(&listed);
     let mut a: Vec<Item> = listed
         .iter()
-        .filter_map(|app| {
+        .zip(prefolded_apps.iter())
+        .filter_map(|(app, (folded_name, stem))| {
             let t = Target::App { id: app.id.clone(), name: app.name.clone() };
-            let by_name = score_with(&app.name, &q, true);
-            let by_file = crate::run_names::app_file_stem(&app.id).and_then(|stem| score(&stem, &q)).map(|s| s - FILE_NAME_MATCH);
+            let by_name = score_folded_with_raw(folded_name, Some(&app.name), &q, true);
+            let by_file = stem.as_ref().and_then(|(raw_s, folded_s)| score_folded_with_raw(folded_s, Some(raw_s), &q, false)).map(|s| s - FILE_NAME_MATCH);
             let s = by_name.max(by_file)?;
             Some(Item { score: s + lift(&t), title: app.name.clone(), detail: String::new(), section: Section::Apps, target: t })
         })
@@ -1058,7 +1220,7 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
     // `services.msc`). Not offered when an app in the list is that very program (the app's own row stands for it).
     if let Some(exe) = crate::run_names::resolve(query.trim()) {
         let wanted = crate::run_names::stem_of(query.trim());
-        let an_app_is_it = listed.iter().any(|app| crate::run_names::app_file_stem(&app.id).is_some_and(|s| s == wanted));
+        let an_app_is_it = prefolded_apps.iter().any(|(_, stem)| stem.as_ref().is_some_and(|(s, _)| s == &wanted));
         if !an_app_is_it {
             let folder = exe.parent().map(|d| d.display().to_string()).unwrap_or_default();
             let t = Target::Path { path: exe.clone(), dir: false };
@@ -1076,13 +1238,16 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
     items.extend(crate::settings_rows::find(&q, &lift));
     // bookmarks
     if with_bookmarks {
-        let mut b: Vec<Item> = bookmarks()
+        let bms = bookmarks();
+        let prefolded_bms = folded_bookmarks(&bms);
+        let mut b: Vec<Item> = bms
             .iter()
-            .filter_map(|bm| {
-                let host = bm.url.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").trim_start_matches("www.");
-                let s = score(&bm.name, &q).or_else(|| score(host, &q).map(|s| s - 100))?;
+            .zip(prefolded_bms.iter())
+            .filter_map(|(bm, (fn_name, host, fn_host))| {
+                let s = score_folded_with_raw(fn_name, Some(&bm.name), &q, false)
+                    .or_else(|| score_folded_with_raw(fn_host, Some(host), &q, false).map(|s| s - 100))?;
                 let t = Target::Url { url: bm.url.clone() };
-                Some(Item { score: s + lift(&t), title: bm.name.clone(), detail: host.to_string(), section: Section::Bookmarks, target: t })
+                Some(Item { score: s + lift(&t), title: bm.name.clone(), detail: host.clone(), section: Section::Bookmarks, target: t })
             })
             .collect();
         b.sort_by_key(|i| std::cmp::Reverse(i.score));
@@ -1124,74 +1289,118 @@ pub(crate) fn set_file_search_options(include_hidden: bool, result_limit: usize)
 }
 
 pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
-    let limit = FILE_RESULT_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
-    let q = fold(query.trim());
-    let (used, lift) = lifts(query);
-    let mut index_building = false;
-    let status = rf_win::indexer::status();
-    // on in Settings but not started yet (it starts a few seconds after rustyfiles): coming
+    search_files_cancellable(query, index_on, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// Cancellable [`search_files`]: queries all ready drives in parallel via the tokenized name
+/// index (preserving `ext:`, `-ext:`, glob and multi-word matches) and reuses in-memory `is_dir`
+/// flags without extra `std::fs::metadata` disk calls for indexed hits.
+pub(crate) fn search_files_cancellable(query: &str, index_on: bool, cancel: &std::sync::atomic::AtomicBool) -> FilesFound {
     let index_off = !index_on;
-    if index_on && status.is_empty() {
-        index_building = true;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return FilesFound { items: Vec::new(), index_building: false, index_off };
     }
-    // a wildcard query ("*.psd") is the index's glob: its hits all match equally
-    let glob = query.contains(['*', '?']);
-    let mut hits: Vec<(i32, PathBuf)> = Vec::new();
+    let limit = FILE_RESULT_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    let trimmed = query.trim();
+    let has_ext = rf_core::namefilter::has_ext_word(trimmed);
+    let nf = has_ext.then(|| rf_core::namefilter::parse(trimmed));
+    let name_part = nf.as_ref().map_or(trimmed, |f| f.name.as_str()).trim();
+    let glob = name_part.contains(['*', '?']);
+    let q = fold(name_part);
+    let (used, lift) = lifts(query);
+    let hidden = INCLUDE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
+
+    let mut hits: Vec<(i32, PathBuf, bool)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut add = |p: PathBuf, hits: &mut Vec<(i32, PathBuf)>| {
-        if !seen.insert(p.clone()) {
-            return;
+    let index_building: bool;
+
+    #[cfg(windows)]
+    {
+        let (found, any_building, has_any_slot) =
+            rf_win::indexer::search_all_tokenized_cancellable(trimmed, hidden, false, MAX_FILE_RESULT_LIMIT, cancel);
+        index_building = any_building || (index_on && !has_any_slot);
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return FilesFound { items: Vec::new(), index_building, index_off };
         }
-        let s = if glob { Some(500) } else { score(&file_name(&p), &q) };
-        if let Some(s) = s {
-            // a shallower path is likelier what is meant
-            let depth = p.components().count() as i32;
-            hits.push((s - depth * 4, p));
+        for (sc, p, is_dir) in found {
+            if seen.insert(p.clone()) {
+                let depth = p.components().count() as i32;
+                hits.push((sc - depth * 4, p, is_dir));
+            }
         }
-    };
-    for (root, state, _, _) in status {
-        match state {
-            rf_win::indexer::State::Ready => {}
-            rf_win::indexer::State::Building => {
-                index_building = true;
+    }
+    #[cfg(not(windows))]
+    {
+        let status = rf_win::indexer::status();
+        let mut building = index_on && status.is_empty();
+        let flat_score = glob || q.is_empty();
+        for (root, state, _, _) in status {
+            match state {
+                rf_win::indexer::State::Ready => {}
+                rf_win::indexer::State::Building => {
+                    building = true;
+                    continue;
+                }
+                _ => continue,
+            }
+            let rank = |name: &str| if flat_score { Some(500) } else { score(name, &q) };
+            if let Some(found) = rf_win::indexer::search_ranked_entries(trimmed, &root, hidden, false, MAX_FILE_RESULT_LIMIT, &rank) {
+                for (sc, p, is_dir) in found {
+                    if seen.insert(p.clone()) {
+                        let depth = p.components().count() as i32;
+                        hits.push((sc - depth * 4, p, is_dir));
+                    }
+                }
+            }
+        }
+        index_building = building;
+    }
+
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return FilesFound { items: Vec::new(), index_building, index_off };
+    }
+
+    // What was opened before is always a candidate (the cap above could leave it out); skip disk
+    // checks for paths already returned from the in-memory index.
+    for u in used.values() {
+        if let Target::Path { path, .. } = &u.target {
+            if seen.contains(path) {
                 continue;
             }
-            _ => continue,
-        }
-        // the best names first, whatever their place in the index (a common fragment matches
-        // tens of thousands of files)
-        let rank = |name: &str| if glob { Some(500) } else { score(name, &q) };
-        let hidden = INCLUDE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
-        if let Some(found) = rf_win::indexer::search_ranked(query.trim(), &root, hidden, MAX_FILE_RESULT_LIMIT, &rank) {
-            for (_, p) in found {
-                add(p, &mut hits);
+            let fname = file_name(path);
+            if let Some(ref f) = nf
+                && !f.ext_ok(&fname)
+            {
+                continue;
+            }
+            let sc = if glob || q.is_empty() {
+                if glob {
+                    rf_core::entry::matches_patterns(name_part, &fname).then_some(500)
+                } else {
+                    Some(500)
+                }
+            } else {
+                score(&fname, &q)
+            };
+            if let Some(sc) = sc
+                && let Ok(meta) = std::fs::metadata(path)
+            {
+                seen.insert(path.clone());
+                let depth = path.components().count() as i32;
+                hits.push((sc - depth * 4, path.clone(), meta.is_dir()));
             }
         }
     }
-    // what was opened before is always a candidate (the cap above could leave it out); only a
-    // name that matches is looked for on the disk
-    for u in used.values() {
-        if let Target::Path { path, .. } = &u.target
-            && (glob || score(&file_name(path), &q).is_some())
-            && path.exists()
-        {
-            add(path.clone(), &mut hits);
-        }
-    }
+
     let mut f: Vec<Item> = hits
         .into_iter()
-        .map(|(s, p)| {
-            let target = Target::Path { path: p.clone(), dir: false };
+        .map(|(s, p, is_dir)| {
+            let target = Target::Path { path: p.clone(), dir: is_dir };
             Item { score: s + lift(&target), title: file_name(&p), detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(), section: Section::Files, target }
         })
         .collect();
     f.sort_by_key(|i| std::cmp::Reverse(i.score));
     f.truncate(limit);
-    for i in &mut f {
-        if let Target::Path { path, dir } = &mut i.target {
-            *dir = std::fs::metadata(&*path).is_ok_and(|m| m.is_dir());
-        }
-    }
     FilesFound { items: f, index_building, index_off }
 }
 
@@ -1371,6 +1580,8 @@ pub struct QuickSearch {
     /// The glass behind the window, when HyperGlass is the app's backdrop (`None`: Windows' acrylic).
     glass: Option<crate::glass_watch::PopupGlass>,
     _glass_watch: Option<Task<()>>,
+    /// Cancels any in-flight background search the instant a newer keystroke arrives.
+    search_cancel: Arc<std::sync::atomic::AtomicBool>,
     _search: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -1447,6 +1658,7 @@ impl QuickSearch {
             suppress_click: false,
             glass,
             _glass_watch: glass_watch,
+            search_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _search: None,
             _subs: subs,
         };
@@ -1455,14 +1667,21 @@ impl QuickSearch {
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
+        self.search_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.search_cancel = cancel.clone();
         self.generation += 1;
         let generation = self.generation;
         let query = self.input.read(cx).value().to_string();
         let s = cx.global::<Settings>();
         let (engine, with_bookmarks, index_on, show_recent) = (s.web_search, s.quick_search_bookmarks, s.name_index, s.quick_search_recent);
-        let work = cx.background_spawn(async move { search(&query, engine, with_bookmarks, index_on, show_recent) });
+        let cancel_work = cancel.clone();
+        let work = cx.background_spawn(async move { search_cancellable(&query, engine, with_bookmarks, index_on, show_recent, &cancel_work) });
         self._search = Some(cx.spawn(async move |this, cx| {
             let found = work.await;
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;

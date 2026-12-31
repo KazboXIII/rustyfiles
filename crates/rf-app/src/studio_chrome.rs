@@ -1,12 +1,13 @@
 //! Studio window chrome. All navigation, menus and transfers belong to the current Workspace.
 use super::*;
-use crate::ctx_menu::BarMenu;
+#[path = "studio_toolbar.rs"]
+mod toolbar;
 
 #[derive(Clone)]
 struct Zoom;
 
 fn button(id: &'static str, icon: L, label: &'static str, p: &Palette) -> Stateful<Div> {
-    let hover = if id == "studio-new" { p.text_secondary } else { p.hover };
+    let hover = p.hover;
     h_flex().id(id).role(Role::Button).aria_label(label).cursor_pointer().justify_center()
         .size(px(30.)).flex_shrink_0().rounded(px(7.)).gap(px(6.)).text_size(px(12.5))
         .hover(move |s| s.bg(hover)).tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(w, cx))
@@ -69,19 +70,6 @@ impl Workspace {
 
     pub(in crate::workspace) fn studio_rail_width(&self) -> f32 { (self.viewport_w * 0.158).clamp(188., 244.).round() }
 
-    pub(in crate::workspace) fn studio_left(&self, cx: &App) -> f32 {
-        let s = cx.global::<Settings>();
-        let tabs = if s.vertical_tabs && !self.is_picker() { vertical_tabs_layout(s.vertical_tabs_width, s.vertical_tabs_collapsed, self.viewport_w).0 } else { 0. };
-        if self.studio_active(cx) && self.sidebar_open && self.studio_rail_fits(tabs) {
-            self.studio_rail_width()
-        } else { 0. }
-    }
-
-    pub(in crate::workspace) fn studio_tab_x(&self, x: f32, cx: &App) -> f32 {
-        let left = self.studio_left(cx);
-        if left > 0. { x - left + TITLEBAR_LEAD } else { x }
-    }
-
     pub(in crate::workspace) fn studio_inspector_visible(&self, cx: &App) -> bool {
         self.preview_open && (self.studio.panel != 0 || match self.active_tab().read(cx).location() {
             Location::Home => self.studio.home_inspector,
@@ -138,6 +126,7 @@ impl Workspace {
         let accent = p.accent;
         for (i, pin) in pins.into_iter().enumerate() {
             let name = places::pin_title(&pin);
+            let shell = should_probe_sidebar_path(&pin.path).then(|| crate::image_cache::studio_pin_icon(pin.shell_icon.as_deref()));
             let drag = PinDrag { ix: i, path: pin.path.clone(), title: name.clone().into() };
             let target = Location::Path(pin.path.clone());
             let active = target == cur;
@@ -151,7 +140,7 @@ impl Workspace {
                 })
                 .on_drop(cx.listener(move |ws, d: &PinDrag, _, cx| ws.move_sidebar_pin(Some(&d.path), Some(&pin.path), cx)))
                 .child(self.sidebar_item_with_shell_icon(("studio-pin-row", i).into(), pin.icon, if active { accent } else { p.text_tertiary },
-                    name, target, active, true, None, p, cx, &[], pin.shell_icon.as_deref())));
+                    name, target, active, true, None, p, cx, &[], shell)));
         }
         rows = rows.child(drive_heading);
         for (i, drive) in drives.into_iter().enumerate() {
@@ -201,7 +190,7 @@ impl Workspace {
         v_flex().w(px(self.studio_rail_width())).h_full().flex_shrink_0().bg(p.sidebar_bg).border_r_1().border_color(p.divider)
             .child(h_flex().h(px(55.)).px(px(19.)).flex_shrink_0().gap(px(9.))
                 .child(img(logo).size(px(25.)).object_fit(ObjectFit::Contain))
-                .child(div().flex_1().font_weight(FontWeight::BOLD).text_size(px(16.)).child("RustyFiles"))
+                .child(div().flex_1().font_weight(FontWeight::BOLD).text_size(px(16.)).child(crate::brand::APP_NAME))
                 .child(button("studio-hide", L::PanelLeftClose, t!("Kenar çubuğu"), p)
                     .on_click(cx.listener(|ws, _, _, cx| {
                         if ws.studio.floating_rail {
@@ -218,87 +207,6 @@ impl Workspace {
                 .child(button("studio-theme", L::Sun, t!("Tema"), p).on_click(move |_, _, cx| {
                     crate::settings::update(cx, |s| s.theme = if dark { crate::settings::ThemePref::Light } else { crate::settings::ThemePref::Dark })
                 }))).into_any_element()
-    }
-
-    pub(in crate::workspace) fn studio_top_actions(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        h_flex().flex_shrink_0().mb(px(7.)).gap_1()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(crate::status_center::render_button(&self.ops, p, cx))
-            .child(button("studio-tools", L::Ellipsis, t!("Stüdyo araçları"), p)
-                .when(self.studio.panel != 0, |d| d.bg(p.selection).text_color(p.accent))
-                .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(6, cx))))
-            .into_any_element()
-    }
-
-    pub(in crate::workspace) fn studio_navigation(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        h_flex().flex_shrink_0().gap(px(5.))
-            .when(self.viewport_w >= 800. && !self.search_mode, |d| d.child(h_flex().id("studio-search")
-                .w(px((self.viewport_w * 0.18).clamp(156., 315.))).h(px(34.)).mx_1().px(px(11.)).gap_2().rounded(px(8.))
-                .border_1().border_color(p.divider).bg(p.sidebar_bg).text_color(p.text_tertiary).text_size(px(12.)).cursor_text()
-                .child(Icon::new(L::Search).size(px(15.))).child(div().flex_1().truncate().child(t!("Tüm dosyalarda ara")))
-                .child(div().px_1().bg(p.tile_bg).rounded_sm().text_size(px(10.)).child("Ctrl F"))
-                .on_click(cx.listener(|ws, _, w, cx| { ws.enter_search(w, cx); ws.search_everywhere = true; }))))
-            .when(!self.is_picker(), |d| d.child(button("studio-split", L::Columns2, t!("Böl"), p)
-                .when(self.tabs[self.active].right.is_some(), |d| d.bg(p.selection).text_color(p.accent))
-                .on_click(cx.listener(|ws, _, w, cx| ws.toggle_dual_pane(w, cx)))))
-            .child(button("studio-details", L::PanelRight, t!("İncele"), p)
-                .when(self.studio_inspector_visible(cx), |d| d.bg(p.selection).text_color(p.accent))
-                .on_click(cx.listener(|ws, _, _, cx| {
-                    if ws.studio.panel != 0 { ws.studio.panel = 0; ws.preview_open = true; cx.notify(); }
-                    else { ws.toggle_preview(cx); }
-                }))).into_any_element()
-    }
-
-    fn studio_menu(&mut self, menu: BarMenu, w: &mut Window, cx: &mut Context<Self>) {
-        let pos = w.mouse_position();
-        self.with_tab(cx, |v, cx| v.show_bar_menu(menu, pos, w, cx));
-    }
-
-    pub(in crate::workspace) fn studio_header(&self, width: f32, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let v = self.active_tab().read(cx);
-        let home = matches!(v.location(), Location::Home);
-        if matches!(v.location(), Location::Settings) { return div().into_any_element(); }
-        let title = match v.location() {
-            Location::Tag(id) if Some(*id) == crate::tags::favorites(cx) => t!("Favoriler").to_string(),
-            _ if v.studio_recent() => t!("Son kullanılanlar").to_string(),
-            _ => v.title(cx),
-        };
-        let grid = v.view_mode == ViewMode::Grid && v.grid_style == GridStyle::Tiles;
-        let list = v.view_mode == ViewMode::Details;
-        let folder = v.location().path().is_some();
-        let wide = width >= 640.;
-        let reason = v.studio_adaptive_reason();
-        let adaptive_available = matches!(v.location(), Location::Path(_)) && !cx.global::<Settings>().sync_layout;
-        let split = self.tabs[self.active].right.is_some();
-        let shelf = self.shelf_open;
-        let pad = if width < 520. { 10. } else { (self.viewport_w * 0.021).clamp(18., 36.) };
-        h_flex().h(px(if wide { 66. } else { 54. })).w_full().min_w_0().flex_shrink_0().px(px(pad)).gap(px(6.)).bg(p.content_bg)
-            .child(h_flex().id("studio-title").flex_1().min_w_0().gap_2().cursor_pointer()
-                .child(div().flex_shrink_1().min_w_0().truncate().text_size(px(if wide { 23. } else { 18. })).font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(Icon::new(L::ChevronDown).size(px(14.)).text_color(p.text_secondary))
-                .on_click(cx.listener(|ws, _, _, cx| ws.studio_panel(6, cx))))
-            .when(home, |d| d.child(chip("studio-setup", t!("Hızlı kurulum"), false, p)
-                .on_click(cx.listener(|ws, _, _, cx| ws.with_tab(cx, |v, cx| v.studio_home(false, true, cx))))))
-            .when(!home, |d| d
-                .when(folder, |d| d.child(button("studio-new", L::Plus, t!("Yeni"), p).w(px(if wide { 76. } else { 32. })).h(px(32.))
-                    .bg(p.text).text_color(p.content_bg)
-                    .when(wide, |d| d.child(t!("Yeni"))).on_click(cx.listener(|ws, _, w, cx| ws.studio_menu(BarMenu::New, w, cx)))))
-                .when(adaptive_available, |d| d.child(button("studio-adaptive", L::Sparkles, reason.unwrap_or(t!("Uyarlanabilir düzen")), p)
-                    .when(wide, |d| d.w_auto().px_2().child(t!("Uyarlanabilir")))
-                    .when(reason.is_some(), |d| d.bg(p.selection).text_color(p.accent))
-                    .on_click(cx.listener(|ws, _, _, cx| ws.with_tab(cx, |v, cx| v.studio_use_adaptive(cx))))))
-                .child(button("studio-sort", L::ArrowUpDown, t!("Sırala"), p).w_auto().px_2().bg(p.tile_bg)
-                    .child(t!("Sırala")).when(wide, |d| d.child(Icon::new(L::ChevronDown).size(px(12.))))
-                    .on_click(cx.listener(|ws, _, w, cx| ws.studio_menu(BarMenu::Sort, w, cx))))
-                .child(button("studio-view", L::LayoutPanelLeft, t!("Dosya görünümü"), p).w_auto().px_2().bg(p.tile_bg)
-                    .child(t!("Dosya görünümü")).when(wide, |d| d.child(Icon::new(L::ChevronDown).size(px(12.))))
-                    .on_click(cx.listener(move |ws, _, w, cx| ws.studio_menu(BarMenu::View { dual: split, shelf }, w, cx))))
-                .when(width >= 490., |d| d.child(h_flex().flex_shrink_0().bg(p.tile_bg).rounded(px(8.)).p(px(2.))
-                    .child(button("studio-grid", L::LayoutGrid, t!("Izgara"), p).h(px(26.)).when(grid, |d| d.bg(p.pressed))
-                        .on_click(cx.listener(|ws, _, _, cx| ws.with_tab(cx, |v, cx| v.set_layout(ViewMode::Grid, GridStyle::Tiles, cx)))))
-                    .child(button("studio-list", L::List, t!("Liste"), p).h(px(26.)).when(list, |d| d.bg(p.pressed))
-                        .on_click(cx.listener(|ws, _, _, cx| ws.with_tab(cx, |v, cx| v.set_view_mode(ViewMode::Details, cx))))))))
-            .into_any_element()
     }
 
     pub(in crate::workspace) fn studio_footer(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {

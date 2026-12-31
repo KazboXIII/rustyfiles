@@ -10,18 +10,18 @@ pub(super) struct State {
     pub(super) recent: bool,
 }
 
-// Keep untagged folders consistent when pins move. Color belongs to the file, not its position.
-fn badge(tag: Option<Hsla>) -> Div {
-    let front = tag.unwrap_or_else(|| rgb(0x57a3f8).into());
-    let back = crate::theme::wash(front, rgb(0).into(), 0.20);
-    let c = front.to_rgb();
-    let ink = if c.r * 0.299 + c.g * 0.587 + c.b * 0.114 > 0.70 { rgb(0x1c1d21) } else { rgb(0xffffff) };
-    div().relative().w(px(44.)).h(px(33.)).flex_shrink_0()
-        .child(div().absolute().top_0().left(px(2.)).w(px(23.)).h(px(13.)).rounded(px(4.)).bg(back))
-        .child(div().absolute().top(px(5.)).left(px(1.)).w(px(42.)).h(px(21.)).rounded(px(5.)).bg(back))
-        .child(h_flex().absolute().bottom_0().w_full().h(px(25.)).rounded(px(5.)).bg(front)
-            .border_t_2().border_color(rgba(0xffffff88)).justify_center()
-            .when(tag.is_some(), |d| d.child(Icon::new(L::Tag).size(px(15.)).text_color(ink))))
+const FOLDER_PX: u32 = 44;
+pub(super) const FILE_ICON_PX: u32 = 64;
+
+fn folder_art(picture: Option<Arc<RenderImage>>, tag: Option<Hsla>, p: &Palette) -> Div {
+    let size = px(FOLDER_PX as f32);
+    h_flex().relative().size(size).flex_shrink_0().justify_center()
+        .child(match picture {
+            Some(im) => img(im).size(size).object_fit(ObjectFit::Contain).into_any_element(),
+            None => Icon::new(L::Folder).size(px(36.)).text_color(rgb(0xe8b43f)).into_any_element(),
+        })
+        .when_some(tag, |d, color| d.child(crate::tags::corner_dot(color, p.card_bg)
+            .size(px(12.)).border_2().top(px(3.)).right_0()))
 }
 
 impl FolderView {
@@ -98,12 +98,24 @@ impl FolderView {
         let e = &self.entries[ei as usize];
         let p = &g.p;
         let name = e.shown().to_string();
-        let hidden = e.is_hidden() || e.is_cloud_placeholder() || self.path_of(ei).is_some_and(|path| crate::cut_marks::is_cut(&path));
-        let label = if !e.is_cloud_placeholder() && let Some(path) = self.path_of(ei) {
+        let path = self.path_of(ei);
+        let hidden = e.is_hidden() || e.is_cloud_placeholder() || path.as_deref().is_some_and(crate::cut_marks::is_cut);
+        let tag = path.as_deref().and_then(|path| crate::tags::first_color(path, cx));
+        let known = path.as_deref().and_then(|path| {
+            self.places.read(cx).user_folders.iter().find(|(_, place)| crate::spring_load::same_path(&place.path, path))
+                .map(|(kind, _)| kind.this_pc_name())
+        });
+        let picture = self.images.update(cx, |cache, cx| {
+            if let (Some(path), Some(shell)) = (path.as_deref(), known) {
+                return cache.studio_folder_icon_ui(path, Some(shell), FOLDER_PX, cx);
+            }
+            cache.windows_icon(self.parent_of(ei)?, e, crate::image_cache::ui_px(FOLDER_PX), cx)
+        });
+        let label = if !e.is_cloud_placeholder() && let Some(path) = path {
             self.count_label(path, e.modified_ms, cx)
         } else { t!("Klasör").to_string() };
         let card = h_flex().px(px(15.)).gap(px(13.)).when(hidden, |d| d.opacity(0.55))
-            .child(badge(self.path_of(ei).and_then(|path| crate::tags::first_color(&path, cx))))
+            .child(folder_art(picture, tag, p))
             .child(v_flex().flex_1().min_w_0().gap(px(3.))
                 .child(div().truncate().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(name.clone())
                     .on_mouse_down(MouseButton::Left, cx.listener(|v, _, _, _| v.name_hit = true)))
@@ -125,7 +137,7 @@ impl FolderView {
             .overflow_hidden().rounded(px(7.)).bg(p.tile_bg)
             .child(match thumb {
                 Some(im) if real => img(im).size_full().object_fit(ObjectFit::Cover).rounded(px(7.)).into_any_element(),
-                Some(im) => img(im).size(px(64.)).object_fit(ObjectFit::Contain).into_any_element(),
+                Some(im) => img(im).size(px(FILE_ICON_PX as f32)).object_fit(ObjectFit::Contain).into_any_element(),
                 None => fallback,
             })
             .child(self.selection_check(vi, selected, "cellgrp", &check, cx).absolute().top(px(9.)).left(px(9.)).rounded(px(7.)).size(px(24.)))
@@ -178,11 +190,13 @@ impl FolderView {
             for (i, pin) in pins.iter().enumerate() {
                 let path = pin.path.clone();
                 let selected = self.home_selected.as_ref() == Some(&path);
+                let picture = self.images.update(cx, |cache, cx| cache.studio_folder_icon_ui(&path, pin.shell_icon.as_deref(), FOLDER_PX, cx));
                 cards = cards.child(h_flex().id(("home-folder", i)).cursor_pointer().h(px(70.)).min_w_0().gap_3().px_4().rounded(px(12.))
                     .bg(p.card_bg).border_1().border_color(p.divider).hover(|s| s.bg(p.hover))
                     .when(selected, |d| d.bg(p.selection).border_color(p.selection_border)
                         .when(self.home_tile == Some((0, i)), |d| d.child(home_reveal_probe(cx.entity()))))
-                    .child(badge(crate::tags::first_color(&pin.path, cx))).child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(places::pin_title(pin)))
+                    .child(folder_art(picture, crate::tags::first_color(&path, cx), p))
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(places::pin_title(pin)))
                     .on_click(cx.listener(move |v, ev, _, cx| v.home_tile_click(path.clone(), ev, cx))));
             }
             body = body.child(title(t!("Sabitlenenler"))).child(cards);
@@ -218,10 +232,22 @@ impl FolderView {
         for (i, r) in recent.iter().enumerate() {
             let path = r.target.clone();
             let entry = self.studio.media.get(&path).and_then(Option::as_ref);
-            let thumb = entry.filter(|e| !e.is_cloud_placeholder() && cx.global::<crate::settings::Settings>().show_thumbnails)
-                .and_then(|e| self.images.update(cx, |cache, cx| cache.gallery_thumbnail(path.parent()?, e, 384, cx)));
+            let previews = cx.global::<crate::settings::Settings>().show_thumbnails;
+            let picture = self.images.update(cx, |cache, cx| {
+                let icon = if let Some(e) = entry && let Some(dir) = path.parent() && !e.is_cloud_placeholder() {
+                    if previews && let Some(pic) = cache.gallery_thumbnail(dir, e, 384, cx) {
+                        return Some(img(pic).size_full().rounded(px(8.)).object_fit(ObjectFit::Cover).into_any_element());
+                    }
+                    cache.windows_icon(dir, e, crate::image_cache::ui_px(FILE_ICON_PX), cx)
+                } else if r.is_dir {
+                    cache.shell_icon_ui(crate::image_cache::studio_pin_icon(None), FILE_ICON_PX, cx)
+                } else {
+                    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+                    cache.studio_type_icon_ui(&ext.to_ascii_lowercase(), FILE_ICON_PX)
+                };
+                icon.map(|pic| img(pic).size(px(FILE_ICON_PX as f32)).object_fit(ObjectFit::Contain).into_any_element())
+            });
             let tag = crate::tags::first_color(&path, cx);
-            let thumb_tag = tag.filter(|_| thumb.is_some());
             let picked = self.home_selected.as_ref() == Some(&path);
             let name: SharedString = r.name.clone().into();
             cards = cards.child(v_flex().id(("home-media", i)).min_w_0().p(px(RECENT_PAD)).cursor_pointer()
@@ -229,14 +255,11 @@ impl FolderView {
                 .when(picked, |d| d.bg(p.selection).border_color(p.selection_border)
                     .when(self.home_tile == Some((5, i)), |d| d.child(home_reveal_probe(cx.entity()))))
                 .child(h_flex().h(px(image_h)).w_full().bg(p.card_bg).justify_center().overflow_hidden().rounded(px(8.))
-                    .child(match thumb {
-                        Some(pic) => img(pic).size_full().rounded(px(8.)).object_fit(ObjectFit::Cover).into_any_element(),
-                        None => Icon::new(if r.is_dir { L::Folder } else { L::Files }).size(px(42.))
-                            .text_color(tag.unwrap_or(p.text_tertiary)).into_any_element(),
-                    }))
+                    .child(picture.unwrap_or_else(|| Icon::new(if r.is_dir { L::Folder } else { L::Files })
+                        .size(px(42.)).text_color(p.text_tertiary).into_any_element())))
                 .child(h_flex().mt(px(7.)).px_1().gap_1()
                     .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).line_height(px(18.)).font_weight(FontWeight::SEMIBOLD).child(name.clone()))
-                    .when_some(thumb_tag, |d, c| d.child(Icon::new(L::Tag).size(px(13.)).text_color(c))))
+                    .when_some(tag, |d, c| d.child(Icon::new(L::Tag).size(px(13.)).text_color(c))))
                 .child(div().mt(px(2.)).px_1().truncate().text_size(px(11.5)).line_height(px(16.)).text_color(p.text_tertiary).child(format::datetime(r.used_ms)))
                 .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(w, cx))
                 .on_mouse_down(MouseButton::Left, cx.listener({
