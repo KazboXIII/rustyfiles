@@ -1,5 +1,8 @@
 //! Studio window chrome. All navigation, menus and transfers belong to the current Workspace.
 use super::*;
+use crate::folder_view::row_motion::{Fade, Pointer};
+use crate::glass::key_of;
+use std::time::Instant;
 #[path = "studio_toolbar.rs"]
 mod toolbar;
 
@@ -14,12 +17,22 @@ fn button(id: &'static str, icon: L, label: &'static str, p: &Palette) -> Statef
         .child(Icon::new(icon).size(px(15.)))
 }
 
-fn rail_button(id: &'static str, icon: L, text: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
-    let hover = p.hover;
+#[derive(Default)]
+struct RailMotion {
+    pointer: Pointer,
+    selection: Fade,
+    frame: Option<Instant>,
+}
+
+// The sidebar belongs to the window, even when a navigation activates a different tab.
+#[derive(Default)]
+struct Rails(HashMap<EntityId, RailMotion>);
+impl Global for Rails {}
+
+fn rail_button(id: &'static str, icon: L, text: &'static str, on: bool, p: &Palette, cx: &Context<Workspace>) -> Stateful<Div> {
     h_flex().id(id).role(Role::Button).aria_label(text).w_full().flex_shrink_0().h(px(34.)).px_3()
         .gap(px(12.)).rounded(px(8.)).cursor_pointer().text_size(px(13.))
-        .when(on, |d| d.bg(p.selection).text_color(p.accent).font_weight(FontWeight::SEMIBOLD))
-        .when(!on, |d| d.hover(move |s| s.bg(hover)))
+        .map(|d| Workspace::studio_rail_row(d, key_of(id), on, p, cx))
         .child(Icon::new(icon).size(px(16.)).text_color(if on { p.accent } else { p.text_tertiary }))
         .child(div().flex_1().min_w_0().truncate().child(text))
 }
@@ -60,6 +73,42 @@ mod picker_tests {
 }
 
 impl Workspace {
+    pub(in crate::workspace) fn studio_rail_row(row: Stateful<Div>, target: u64, active: bool, p: &Palette, cx: &Context<Self>) -> Stateful<Div> {
+        let owner = cx.entity_id();
+        let motion = cx.try_global::<Rails>().and_then(|rails| rails.0.get(&owner));
+        let row = row.relative().when(active, |d| d.text_color(p.text).font_weight(FontWeight::SEMIBOLD));
+        // Two places may point at the same folder. They share the active marker, but
+        // only the actual row under the mouse should light up on hover or press.
+        let id = key_of(&Element::id(&row));
+        let (hover, press, selected) = if let Some(m) = motion && let Some(now) = m.frame {
+            let (hover, press) = m.pointer.levels(id, now);
+            let selected = if target == key_of("studio-shelf") { active as u8 as f32 } else { m.selection.selection(target, now) };
+            (hover, press, selected)
+        } else {
+            (0., 0., active as u8 as f32)
+        };
+        let row = if motion.is_some_and(|m| m.frame.is_some()) {
+            row.on_hover(move |on, _, cx| {
+                if let Some(m) = cx.global_mut::<Rails>().0.get_mut(&owner) {
+                    m.pointer.hover(id, *on, Instant::now());
+                    cx.notify(owner);
+                }
+            })
+        } else {
+            row.when(!active, |d| d.hover(|s| s.bg(p.hover)))
+        };
+        let accent: Hsla = if p.dark { rgb(0x1687fa).into() } else { p.accent };
+        row.when(hover + press + selected > 0., |d| {
+            let base = theme::wash(p.sidebar_bg, p.hover, hover);
+            let fill = theme::wash(base, theme::wash(p.hover, p.pressed, 0.4), selected);
+            d.bg(theme::wash(fill, accent, press * 0.30))
+        }).when(selected > 0., |d| {
+            let half = 5. + 3. * selected;
+            d.child(div().absolute().left_0().top(relative(0.5)).mt(px(-half)).w(px(3.)).h(px(2. * half))
+                .rounded_full().bg(accent.opacity(selected)))
+        })
+    }
+
     pub(in crate::workspace) fn studio_active(&self, cx: &App) -> bool {
         self.compact.is_none() && cx.global::<Settings>().studio_view
     }
@@ -105,17 +154,36 @@ impl Workspace {
         let tags = if show_tags { cx.global::<crate::tags::Tags>().0.defs.clone() } else { Vec::new() };
         let shelf = self.shelf.read(cx).count();
         let here = cur.path().map(Path::to_path_buf);
+        let selected = match &cur {
+            Location::Home if recent => key_of("studio-recent"),
+            Location::Home => key_of("studio-home"),
+            Location::Settings => key_of("studio-settings"),
+            Location::Tag(id) if Some(*id) == favorites => key_of("studio-favorites"),
+            _ => key_of(&cur),
+        };
+        let owner = cx.entity_id();
+        let animate = !cx.reduce_motion() && crate::settings::animations();
+        if !cx.try_global::<Rails>().is_some_and(|r| r.0.contains_key(&owner)) {
+            cx.on_release(move |_, cx| {
+                if cx.has_global::<Rails>() { cx.global_mut::<Rails>().0.remove(&owner); }
+            }).detach();
+        }
+        let motion = cx.default_global::<Rails>().0.entry(owner).or_default();
+        let now = Instant::now();
+        motion.frame = animate.then_some(now);
+        let switching = motion.selection.select(selected, now, animate);
+        let moving = motion.pointer.frame(now, animate) || switching;
         let mut rows = v_flex().id("studio-places").flex_1().min_h_0().overflow_y_scroll().px(px(11.)).py(px(10.)).gap(px(1.))
-            .child(rail_button("studio-home", L::House, t!("Ana sayfa"), cur == Location::Home && !recent, p)
+            .child(rail_button("studio-home", L::House, t!("Ana sayfa"), cur == Location::Home && !recent, p, cx)
                 .on_click(cx.listener(|ws, _, w, cx| ws.studio_home_page(false, w, cx))))
-            .child(rail_button("studio-recent", L::Clock, t!("Son kullanılanlar"), recent, p)
+            .child(rail_button("studio-recent", L::Clock, t!("Son kullanılanlar"), recent, p, cx)
                 .on_click(cx.listener(|ws, _, w, cx| ws.studio_home_page(true, w, cx))))
-            .child(rail_button("studio-favorites", L::Star, t!("Favoriler"), favorites.is_some_and(|id| cur == Location::Tag(id)), p)
+            .child(rail_button("studio-favorites", L::Star, t!("Favoriler"), favorites.is_some_and(|id| cur == Location::Tag(id)), p, cx)
                 .on_click(cx.listener(|ws, _, w, cx| {
                     let id = crate::tags::favorite_id(cx);
                     ws.navigate(Location::Tag(id), w, cx);
                 })))
-            .child(rail_button("studio-shelf", L::Layers, t!("Raf"), self.shelf_open, p)
+            .child(rail_button("studio-shelf", L::Layers, t!("Raf"), self.shelf_open, p, cx)
                 .when(shelf > 0, |d| d.child(div().bg(p.tile_bg).rounded_md().px_1().text_size(px(11.)).child(shelf.to_string())))
                 .on_click(cx.listener(|ws, _, _, cx| ws.toggle_shelf(cx))))
             .child(pin_heading.id("studio-pinned")
@@ -179,7 +247,8 @@ impl Workspace {
         for tag in tags.into_iter().filter(|t| Some(t.id) != favorites) {
             let id = tag.id;
             rows = rows.child(h_flex().id(("studio-tag", id as usize)).w_full().h(px(34.)).flex_shrink_0().gap(px(16.)).pl(px(17.))
-                .rounded(px(8.)).cursor_pointer().hover(|s| s.bg(p.hover)).when(cur == Location::Tag(id), |d| d.bg(p.selection))
+                .rounded(px(8.)).cursor_pointer()
+                .map(|d| Self::studio_rail_row(d, key_of(&Location::Tag(id)), cur == Location::Tag(id), p, cx))
                 .child(div().size(px(7.)).rounded_full().bg(rgb(tag.color)))
                 .child(div().flex_1().truncate().child(crate::i18n::td(&tag.name)))
                 .on_click(cx.listener(move |ws, _, w, cx| ws.navigate(Location::Tag(id), w, cx))));
@@ -188,6 +257,14 @@ impl Workspace {
         let logo = LOGO.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::PNG, include_bytes!("../assets/studio-folder.png").to_vec()))).clone();
         let dark = p.dark;
         v_flex().w(px(self.studio_rail_width())).h_full().flex_shrink_0().bg(p.sidebar_bg).border_r_1().border_color(p.divider)
+            .when(animate, |d| d.capture_any_mouse_down(move |ev, _, cx| {
+                if ev.button == MouseButton::Left && let Some(m) = cx.global_mut::<Rails>().0.get_mut(&owner)
+                    && let Some(id) = m.pointer.hovered() {
+                    m.pointer.press(id, Instant::now());
+                    cx.notify(owner);
+                }
+            }))
+            .when(moving, |d| d.child(canvas(|_, _, _| (), |_, _, window, _| window.request_animation_frame()).absolute().inset_0()))
             .child(h_flex().h(px(55.)).px(px(19.)).flex_shrink_0().gap(px(9.))
                 .child(img(logo).size(px(25.)).object_fit(ObjectFit::Contain))
                 .child(div().flex_1().font_weight(FontWeight::BOLD).text_size(px(16.)).child(crate::brand::APP_NAME))
@@ -202,7 +279,7 @@ impl Workspace {
                     }))))
             .child(rows)
             .child(h_flex().px_2().h(px(40.)).flex_shrink_0().border_t_1().border_color(p.divider)
-                .child(div().flex_1().child(rail_button("studio-settings", L::SlidersHorizontal, t!("Ayarlar"), cur == Location::Settings, p)
+                .child(div().flex_1().child(rail_button("studio-settings", L::SlidersHorizontal, t!("Ayarlar"), cur == Location::Settings, p, cx)
                     .on_click(cx.listener(|ws, _, w, cx| ws.navigate(Location::Settings, w, cx)))))
                 .child(button("studio-theme", L::Sun, t!("Tema"), p).on_click(move |_, _, cx| {
                     crate::settings::update(cx, |s| s.theme = if dark { crate::settings::ThemePref::Light } else { crate::settings::ThemePref::Dark })

@@ -37,6 +37,7 @@ pub(crate) mod prop_cols;
 /// The Photos layout: justified rows of pictures under month headers.
 mod photos;
 mod gallery;
+pub(crate) mod row_motion;
 mod adaptive;
 /// Combined duration of selected media files for the status bar.
 mod sel_duration;
@@ -2930,7 +2931,9 @@ impl FolderView {
                     .when(!selected && alternating && vi % 2 == 1, |d| d.bg(p.stripe()))
                     // the "Recent changes heatmap" (Sort and group menu), as in Details
                     .when_some(heat.filter(|_| !selected), |d, h| d.bg(h))
-                    .when(!selected, |d| d.hover(|s| s.bg(if alternating { p.stripe_hover() } else { p.hover })))
+                    .when(!selected && self.studio.frame.is_none(), |d| d.hover(|s| s.bg(if alternating { p.stripe_hover() } else { p.hover })))
+                    .when_some(self.studio.feedback(vi, selected, if alternating { p.stripe_hover() } else { p.hover },
+                        heat.unwrap_or_else(|| if alternating && vi % 2 == 1 { p.stripe() } else { p.content_bg }), &p), |d, bg| d.bg(bg))
                     .child(div().flex_shrink_0().relative().on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.icon_hit = true)).child(download_marked(link_marked(
                         faded(match &shell_icon {
                             Some(im) => img(im.clone()).size(px(16.)).flex_shrink_0().into_any_element(),
@@ -3405,6 +3408,7 @@ impl FolderView {
         }
         // (another listing: a click made before it is not the first click of a double click in it)
         self.load_serial += 1;
+        self.studio.pointer = row_motion::Pointer::default();
         // (the ".." row of the folder that goes does not keep the keyboard in the next one)
         self.parent_focus = false;
         // the letters typed to select an item belong to the folder that goes: kept for their 900 ms, "s" (Enter) "d" looked for "sd" in
@@ -7005,8 +7009,9 @@ impl FolderView {
             .when(is_cursor && !selected && self.focus_walk, |d| d.border_1().border_color(p.selection_border))
             // the "Recent changes heatmap" (Sort and group menu): the tile's whole box, under the hover
             .when_some(g.heat_now.filter(|_| !selected).and_then(|now| entry_heat(e, now, p.dark)), |d, h| d.bg(h))
-            .when(!selected && part.is_none(), |d| d.hover(|s| s.bg(hover)))
-            .when(!selected && part.is_some() && self.grid_hover.is_some_and(|(h, _)| h == vi), |d| d.bg(hover))
+            .when(!selected && part.is_none() && self.studio.frame.is_none(), |d| d.hover(|s| s.bg(hover)))
+            .when(!selected && part.is_some() && self.studio.frame.is_none() && self.grid_hover.is_some_and(|(h, _)| h == vi), |d| d.bg(hover))
+            .when_some(self.studio.feedback(vi, selected, hover, if self.gallery() && e.is_dir() { p.card_bg } else { p.content_bg }, &p), |d, bg| d.bg(bg))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_mouse_down(vi, ev, window, cx)),
@@ -7082,6 +7087,10 @@ impl FolderView {
         self.commit_rename_if_open(window, cx);
         window.focus(&self.focus, cx);
         let Some(&ei) = self.visible.get(vi) else { return };
+        if self.studio.frame.is_some() {
+            self.studio.pointer.press(vi as u64, Instant::now());
+            cx.notify();
+        }
         let plain = !ev.modifiers.control && !ev.modifiers.shift;
         // Settings → "Open items with a single click"
         let single = self.opens_on_single_click(ei, cx);
@@ -7200,6 +7209,10 @@ impl FolderView {
 
     /// Loads supported file metadata after a brief hover and feeds the item hover card popup; a folder is measured once its card opens (`hover_card_opened`).
     fn item_hover(&mut self, vi: usize, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.studio.frame.is_some() {
+            self.studio.pointer.hover(vi as u64, on, Instant::now());
+            cx.notify();
+        }
         self.menu_prefetch_hover(vi, on, cx);
         if !on {
             // by this item's key: when the pointer moved to the next item first, this late leave must not cancel the next one's wait
@@ -10250,7 +10263,9 @@ impl FolderView {
                 .when(!selected && alternating && vi % 2 == 1, |d| d.bg(p.stripe()))
                 // the "Recent changes heatmap" (Sort and group menu): over the stripe, under the hover
                 .when_some(heat.filter(|_| !selected), |d, h| d.bg(h))
-                .when(!selected, |d| d.hover(|s| s.bg(if alternating { p.stripe_hover() } else { p.hover })))
+                .when(!selected && self.studio.frame.is_none(), |d| d.hover(|s| s.bg(if alternating { p.stripe_hover() } else { p.hover })))
+                .when_some(self.studio.feedback(vi, selected, if alternating { p.stripe_hover() } else { p.hover },
+                    heat.unwrap_or_else(|| if alternating && vi % 2 == 1 { p.stripe() } else { p.content_bg }), &p), |d, bg| d.bg(bg))
                 // the focused one of several: an outline laid over the row, not a border of it, which moved the row's content and its
                 // pill a pixel (issue 276)
                 .when(cursor_outline(is_cursor, selected, self.selected.len(), self.focus_walk, self.tc_on), |d| {
@@ -13297,6 +13312,12 @@ pub(crate) fn open_in_background_sorted(path: PathBuf, key: SortKey, ascending: 
 
 impl Render for FolderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.studio.frame = (self.in_studio() && !cx.reduce_motion() && crate::settings::animations()).then(Instant::now);
+        if let Some(now) = self.studio.frame {
+            if self.studio.pointer.frame(now, true) { window.request_animation_frame(); }
+        } else {
+            self.studio.pointer = row_motion::Pointer::default();
+        }
         self.tc_on = cx.global::<crate::settings::Settings>().tc_keys;
         // (the tiles' height follows the names' lines, which follow the text size: issue 841)
         self.name_line = tile_name_line(f32::from(crate::settings::list_text_px(window)));

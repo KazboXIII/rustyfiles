@@ -40,6 +40,8 @@ mod bookmarks_bar;
 mod studio;
 #[path = "studio_toolbar_layout.rs"]
 mod studio_toolbar_layout;
+#[path = "studio_tab_motion.rs"]
+mod studio_tab_motion;
 use studio_toolbar_layout::StudioLayout;
 pub(crate) use studio::theme_colors as studio_colors;
 
@@ -913,6 +915,7 @@ pub struct Workspace {
     /// Tab being opened with an animation: (its view, a serial so each opening animates anew).
     tab_anim: Option<(Entity<FolderView>, u64)>,
     tab_anim_serial: u64,
+    studio_strip: studio_tab_motion::Strip,
     /// Settings → "dual_pane_tab_card": the card under a dual-pane tab that names its other pane's folder (see `tab_hovered`), the
     /// tab the pointer rests on while the card waits to open, and a serial so each opening or closing animates anew.
     tab_pane_card: Option<PaneCard>,
@@ -2898,6 +2901,7 @@ impl Workspace {
             tab_strip_w: 0.,
             tab_anim: None,
             tab_anim_serial: 0,
+            studio_strip: Default::default(),
             tab_pane_card: None,
             tab_card_wait: None,
             tab_card_serial: 0,
@@ -3748,7 +3752,9 @@ impl Workspace {
         // the tab is already open and usable.
         let animate = crate::settings::animations();
         cx.set_reduce_motion(!animate);
-        if animate {
+        // Studio opens at final width and fades the fill. Don't run the
+        // classic width animation or its cleanup timer behind it.
+        if animate && !(self.studio_active(cx) && !self.is_picker() && !self.tabs_vertical) {
             self.tab_anim_serial += 1;
             let serial = self.tab_anim_serial;
             self.tab_anim = Some((view, serial));
@@ -5535,6 +5541,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
+        use studio_tab_motion::Target;
         let popups_open = self.popups_open(cx);
         let mut tabs = h_flex()
             .id("tabs")
@@ -5594,6 +5601,14 @@ impl Workspace {
         let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         // Windows' pictures on the tabs whenever the sidebar shows them, so a tab matches its folder there (issue 1211)
         let studio = self.studio_active(cx);
+        let desktop = studio && !self.is_picker();
+        let motion = desktop && crate::settings::animations();
+        let now = std::time::Instant::now();
+        let selected = self.tabs[self.active].left.entity_id().as_u64();
+        if self.studio_strip.frame(selected, now, motion) {
+            window.request_animation_frame();
+        }
+        let blue = if p.dark { rgb(0x1687fa).into() } else { p.accent };
         let windows_icons = studio || windows_theme || cx.global::<crate::settings::Settings>().sidebar_windows_icons;
         // (the tab bar has the keyboard in Tab's round: the tab its Left and Right came to wears a ring)
         let ringed = (cx.global::<crate::settings::Settings>().tab_focus_cycle && self.tabbar_focus.is_focused(window))
@@ -5702,7 +5717,10 @@ impl Workspace {
             let tab_lens = (active && self.tab_lens && !tab_claimed).then(|| crate::glass::key_of(&tab.left.entity_id().as_u64()));
             tab_claimed |= tab_lens.is_some();
             let lens_tab = tab_lens.is_some();
-            let anim = self.tab_anim.as_ref().filter(|(v, _)| *v == tab.left).map(|(_, s)| *s);
+            let anim = self.tab_anim.as_ref().filter(|(v, _)| !desktop && *v == tab.left).map(|(_, s)| *s);
+            let target = Target::Tab(card_key);
+            let paint = self.studio_strip.paint(target, now);
+            let selection = if motion { paint.selection } else if active { 1. } else { 0. };
             let el = h_flex()
                     .id(("tab", i))
                     .role(Role::Tab)
@@ -5726,12 +5744,21 @@ impl Workspace {
                     .when(self.tab_lens, |d| d.rounded_t(theme::RADIUS))
                     .when(!self.tab_lens, |d| d.rounded(theme::RADIUS).mb(px(2.)))
                     .text_sm()
-                    .when(studio, |d| d.text_size(px(13.)).rounded(px(5.)).relative()
-                        .when(active, |d| d.child(div().absolute().bottom_0().left(px((tab_w - 24.) / 2.))
-                            .w(px(24.)).h(px(3.)).rounded_t(px(2.)).bg(p.accent))))
+                    .when(studio, |d| {
+                        let line = if desktop { blue } else { p.accent };
+                        d.text_size(px(13.)).rounded(px(5.)).relative()
+                            .when(selection > 0. || paint.hover > 0. || paint.pulse > 0., |d| {
+                                let base = theme::wash(p.titlebar_bg, p.hover, paint.hover);
+                                let fill = theme::wash(base, p.tile_bg, selection);
+                                let pressed = theme::wash(p.tile_bg, blue, 0.30);
+                                d.bg(theme::wash(fill, pressed, paint.pulse))
+                            })
+                            .when(selection > 0., |d| d.child(div().absolute().bottom_0().left(px((tab_w - 24.) / 2.))
+                                .w(px(24.)).h(px(3.)).rounded_t(px(2.)).bg(line.opacity(selection))))
+                    })
                     // while the tab moves (tabs open or close beside it, the window is resized) the scene paints the fill itself: the
                     // engine's lens would trail the tab (see glass::LensPhase)
-                    .when(active && (tab_lens.is_none() || crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_TAB) != crate::glass::LensPhase::Rest), |d| d.bg(if studio { p.tile_bg } else { p.tab_active }))
+                    .when(!studio && active && (tab_lens.is_none() || crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_TAB) != crate::glass::LensPhase::Rest), |d| d.bg(p.tab_active))
                     .when_some(tab_lens, |d, key| {
                         d.relative().child(crate::glass::lens_probe_shaped(
                             crate::glass::SLOT_TAB,
@@ -5742,7 +5769,8 @@ impl Workspace {
                     // the active tab names its colour too: an inherited one is the platform's default, white on Linux (the title
                     // of the active tab was not seen there)
                     .when(active, |d| d.text_color(p.text))
-                    .when(!active, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
+                    .when(!active, |d| d.text_color(p.text_secondary).when(!motion, |d| d.hover(|s| s.bg(p.hover))))
+                    .when(motion && (active || selection > 0.), |d| d.text_color(theme::wash(p.text_secondary, p.text, selection.max(paint.pulse))))
                     // the ring of Tab's round on the tab bar: laid over the tab, not a border of it, so nothing in it moves
                     .when(ringed == Some(i), |d| {
                         d.child(div().absolute().inset_0().rounded(theme::RADIUS).border_2().border_color(p.accent))
@@ -5798,7 +5826,16 @@ impl Workspace {
                     .when_some(tab_tip.filter(|_| !popups_open && other_pane.is_none()), |d, tip| {
                         d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
                     })
-                    .when(other_pane.is_some(), |d| d.on_hover(cx.listener(move |this, on: &bool, _, cx| this.tab_hovered(card_key, *on, cx))))
+                    .when(motion || other_pane.is_some(), |d| {
+                        let show_card = other_pane.is_some();
+                        d.on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                            if motion {
+                                this.studio_strip.hover(target, *on, std::time::Instant::now());
+                                cx.notify();
+                            }
+                            if show_card { this.tab_hovered(card_key, *on, cx); }
+                        }))
+                    })
                     .when_some(pane_card.zip(other_pane.clone()), |d, (card, name)| d.child(tab_pane_card(card, name, tab_w, tab_h, &p)))
                     .when_some(term_dir, |d, dir| {
                         d.child(
@@ -5838,9 +5875,10 @@ impl Workspace {
                             .items_center()
                             .justify_center()
                             .rounded(theme::RADIUS_SM)
-                            // like Files: every tab shows its close button while there is room
+                            // Keep the close target in place while the old tab fades.
                             .when(!roomy && !active, |d| d.invisible())
-                            .group_hover("tab", |s| s.visible())
+                            .when(desktop && !active, |d| d.opacity(selection))
+                            .group_hover("tab", |s| s.visible().opacity(1.))
                             .hover(|s| s.bg(p.pressed))
                             .child(Icon::new(L::X).size(px(12.)))
                             // the press stays with the x: the tab's own press would bring the tab forward first, so closing a tab in the
@@ -5856,6 +5894,7 @@ impl Workspace {
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             // Keep the title bar from turning a tab drag into a window move.
                             cx.stop_propagation();
+                            if motion { this.studio_strip.press(target, std::time::Instant::now()); }
                             this.tab_pressed(i, ev.click_count, window, cx)
                         }),
                     )
@@ -5921,6 +5960,7 @@ impl Workspace {
                             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                 if ev.position.y < strip_bottom {
                                     cx.stop_propagation();
+                                    if motion { this.studio_strip.press(target, std::time::Instant::now()); }
                                     this.tab_pressed(i, ev.click_count, window, cx)
                                 }
                             }),
@@ -5969,6 +6009,7 @@ impl Workspace {
         } else {
             Icon::new(L::Plus).size(px(14.)).into_any_element()
         };
+        let plus = self.studio_strip.paint(Target::Plus, now);
         let new_tab = div()
             .id("new-tab")
             .role(Role::Button)
@@ -5995,10 +6036,21 @@ impl Workspace {
                 |d| d.bg(p.tab_active),
             )
             .text_color(p.text_secondary)
-            .hover(|s| s.bg(p.hover))
+            .when(!motion, |d| d.hover(|s| s.bg(p.hover)))
+            .when(motion, |d| {
+                let base = theme::wash(p.titlebar_bg, p.hover, plus.hover);
+                d.bg(theme::wash(base, blue, 0.48 * plus.pulse))
+                    .on_hover(cx.listener(|this, on: &bool, _, cx| {
+                        this.studio_strip.hover(Target::Plus, *on, std::time::Instant::now());
+                        cx.notify();
+                    }))
+            })
             .child(new_tab_icon)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, window, cx| this.open_new_tab(window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_new_tab(window, cx);
+                if motion { this.studio_strip.press(Target::Plus, std::time::Instant::now()); }
+            }))
             // a right click lists every tab, to find one among many (discussion 1101): the tab search of Ctrl+Shift+A
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(
@@ -6006,7 +6058,7 @@ impl Workspace {
                 cx.listener(|this, _, window, cx| this.toggle_palette(crate::command_palette::PaletteMode::Tabs, window, cx)),
             );
         // after the new tab has grown, the next "+" slides out from behind it
-        let new_tab: AnyElement = match self.tab_anim.as_ref().map(|(_, s)| *s) {
+        let new_tab: AnyElement = match self.tab_anim.as_ref().filter(|_| !desktop).map(|(_, s)| *s) {
             Some(serial) => {
                 let total = (TAB_ANIM_MS + PLUS_ANIM_MS) as f32;
                 let start = TAB_ANIM_MS as f32 / total;
@@ -6087,6 +6139,7 @@ impl Workspace {
             })
         }).flatten();
         let (tabs, new_tab): (Option<AnyElement>, Option<AnyElement>) = if vertical_tabs {
+            self.studio_strip = Default::default();
             (None, None)
         } else {
             let tab_strip_w = titlebar_tabs_width(tabs_width, session_label_width, control_margin);
@@ -8780,7 +8833,7 @@ impl Workspace {
             })
             .relative()
             .when(studio, |d| d.min_h(px(34.)).px(px(12.)).gap(px(12.)).rounded(px(8.)).text_size(px(13.))
-                .when(active, |d| d.bg(p.selection).text_color(p.accent).font_weight(FontWeight::SEMIBOLD)))
+                .map(|d| Self::studio_rail_row(d, crate::glass::key_of(&target), active, p, cx)))
             .when(fluent && !studio, |d| d.bg(p.selection).child(theme::selection_pill(p)))
             .when(kb_ringed, |d| d.child(div().absolute().inset_0().rounded(theme::RADIUS_SM).border_2().border_color(p.accent)))
             // while the row moves (the sidebar scrolls) the scene paints the pill itself: the engine's lens would trail the row
@@ -8788,7 +8841,7 @@ impl Workspace {
                 d.child(crate::glass::lens_stand_in(p.dark, if extra_compact { row_h } else { 32. }))
             })
             .when_some(lens_key, |d, key| d.child(crate::glass::lens_probe(crate::glass::SLOT_SIDEBAR, key)))
-            .when(!active, |d| d.hover(|s| s.bg(p.hover)))
+            .when(!studio && !active, |d| d.hover(|s| s.bg(p.hover)))
             .child(
                 div()
                     .relative()

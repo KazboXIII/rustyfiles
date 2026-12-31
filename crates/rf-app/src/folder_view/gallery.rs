@@ -5,9 +5,23 @@ use super::*;
 pub(super) struct State {
     counts: HashMap<PathBuf, (i64, Option<String>)>,
     pending: usize,
+    pub(super) pointer: row_motion::Pointer,
+    pub(super) frame: Option<Instant>,
     pub(super) media: HashMap<PathBuf, Option<Entry>>,
     pub(super) setup: bool,
     pub(super) recent: bool,
+}
+
+impl State {
+    // Use the list's existing hit tests and hover callbacks, including sliced grid
+    // rows. Sample a single clock for every visible item, without a timer per row.
+    pub(super) fn feedback(&self, vi: usize, selected: bool, hover: Hsla, base: Hsla, p: &Palette) -> Option<Hsla> {
+        let (over, press) = self.pointer.levels(vi as u64, self.frame?);
+        if press == 0. && (selected || over == 0.) { return None; }
+        let fill = if selected { p.selection } else { theme::wash(base, hover, over) };
+        let accent = if p.dark { rgb(0x1687fa).into() } else { p.accent };
+        Some(theme::wash(fill, accent, press * 0.30))
+    }
 }
 
 const FOLDER_PX: u32 = 44;
